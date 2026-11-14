@@ -22,6 +22,11 @@ const argOf = (name, def) => {
 const DRY = process.argv.includes("--dry-run");
 const dbPath = path.resolve(argOf("--from", path.join("data", "roam.db")));
 
+if (!fs.existsSync(dbPath)) {
+  console.log(`No local database found at ${dbPath} — skipping hygiene sweep.`);
+  process.exit(0);
+}
+
 const db = new DatabaseSync(dbPath);
 db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 15000;");
 

@@ -40,6 +40,8 @@ export interface PlanRequest {
   persona?: TravelerPersona;
   groupSize?: number;
   accessibleOnly?: boolean;
+  startHour?: number;
+  endHour?: number;
 }
 
 export interface ScoredPlace {
@@ -397,7 +399,7 @@ export function recomputePlanMetrics(
     const firstIsBreakfast =
       day.stops[0]?.category === "food" &&
       (next.includeBreakfast || day.stops[0]?.timeOfDay === "breakfast");
-    let clock = firstIsBreakfast ? 8 * 60 + 30 : 9 * 60; // 08:30 AM if breakfast stop, else 09:00 AM
+    let clock = next.startHour !== undefined ? Math.round(next.startHour * 60) : (firstIsBreakfast ? 8 * 60 + 30 : 9 * 60);
     let dayTravelMin = 0;
     let dayDistKm = 0;
 
@@ -498,6 +500,25 @@ export function recomputePlanMetrics(
         s.gmapsDirectionsUrl = prevPt
           ? `https://www.google.com/maps/dir/?api=1&origin=${prevPt}&destination=${s.lat},${s.lon}&travelmode=${tm}`
           : `https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lon}&travelmode=${tm}`;
+      }
+    }
+
+    // Cap day stops if exceeding hard cutoffs (endHour or hoursCap)
+    if ((next.endHour !== undefined || next.timeMode === "capped") && day.stops.length > 2) {
+      const sMin = next.startHour !== undefined ? Math.round(next.startHour * 60) : 9 * 60;
+      const maxAllowedClock = next.endHour !== undefined ? Math.round(next.endHour * 60) : (sMin + hoursCap * 60);
+
+      while (day.stops.length > 2) {
+        const lastStop = day.stops[day.stops.length - 1];
+        const [endH, endM] = lastStop.slotEnd ? lastStop.slotEnd.split(":").map(Number) : [0, 0];
+        const lastStopEndMin = endH * 60 + endM;
+        if (lastStopEndMin <= maxAllowedClock + 20) {
+          break;
+        }
+        if (lastStop.locked || lastStop.timeOfDay === "breakfast") {
+          break;
+        }
+        day.stops.pop();
       }
     }
 
@@ -893,12 +914,13 @@ export async function buildTripPlan(places: Experience[], req: PlanRequest): Pro
     }
 
     // Enforce realistic human schedule: maximum 7 stops per day (including meal anchors)
-    if (!hasExplicitSelection && dayCandidates.length > 7) {
+    const dayStopLimit = timeMode === "capped" ? Math.min(maxStopsPerDay, 7) : 7;
+    if (!hasExplicitSelection && dayCandidates.length > dayStopLimit) {
       // Keep breakfast (if index 0) and dinner (if last), trim middle sights
       const hasBk = wantBreakfast && dayCandidates[0]?.exp.category === "food";
       const hasDn = wantDinner && dayCandidates[dayCandidates.length - 1]?.exp.category === "food";
       const middle = dayCandidates.slice(hasBk ? 1 : 0, hasDn ? dayCandidates.length - 1 : dayCandidates.length);
-      const allowedMiddle = 7 - (hasBk ? 1 : 0) - (hasDn ? 1 : 0);
+      const allowedMiddle = Math.max(1, dayStopLimit - (hasBk ? 1 : 0) - (hasDn ? 1 : 0));
       const trimmedMiddle = middle.slice(0, allowedMiddle);
       dayCandidates = [
         ...(hasBk ? [dayCandidates[0]] : []),
@@ -1055,6 +1077,8 @@ export async function buildTripPlan(places: Experience[], req: PlanRequest): Pro
     groupSize: req.groupSize,
     accessibleOnly: req.accessibleOnly,
     isMicroPlan,
+    startHour: req.startHour,
+    endHour: req.endHour,
   };
 
   return recomputePlanMetrics(initialPlan, { reslot: true, hoursPerDayCap: req.hoursPerDay });

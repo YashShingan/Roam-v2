@@ -1,13 +1,11 @@
-"use client";
-
-import { useQuery } from "@tanstack/react-query";
-import { AnimatePresence, motion } from "framer-motion";
 import {
   Compass,
   Crosshair,
+  Grid3X3,
   Hammer,
   Landmark,
   Locate,
+  Map as MapIcon,
   MoonStar,
   Mountain,
   Search,
@@ -15,8 +13,12 @@ import {
   Store,
   Trees,
   UtensilsCrossed,
+  Waves,
+  Zap,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import { useQuery } from "@tanstack/react-query";
 import { CATEGORIES, type Category, type Filters } from "@/lib/types";
 import { translate, type DictKey } from "@/lib/i18n";
 import { useRoam } from "@/lib/store";
@@ -42,31 +44,25 @@ export function FilterBar({
   filters,
   onFilters,
   onOpenCity,
+  view = "grid",
+  onViewChange,
+  onMicroTrip,
+  onHostExperience,
 }: {
   city: string;
   cityLabel: string;
   filters: Filters;
   onFilters: (f: Filters) => void;
   onOpenCity: () => void;
+  view?: "grid" | "map" | "pulse";
+  onViewChange?: (v: "grid" | "map" | "pulse") => void;
+  onMicroTrip?: () => void;
+  onHostExperience?: () => void;
 }) {
   const lang = useRoam((s) => s.lang);
   const t = (k: DictKey) => translate(lang, k);
   const searchRef = useRef<HTMLInputElement>(null);
   const [showAll, setShowAll] = useState(false);
-  const [searchTerm, setSearchTerm] = useState(filters.q);
-
-  useEffect(() => {
-    setSearchTerm(filters.q);
-  }, [filters.q]);
-
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      if (searchTerm !== filters.q) {
-        onFilters(set({ q: searchTerm }));
-      }
-    }, 150);
-    return () => clearTimeout(handler);
-  }, [searchTerm]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -83,51 +79,101 @@ export function FilterBar({
   const localLens = set({ localLens: !filters.localLens });
 
   return (
-    <div className="sticky top-0 z-40 border-b border-border/60 bg-background/85 backdrop-blur-md no-print">
-      <div className="mx-auto max-w-6xl px-3 sm:px-6 py-2.5 sm:py-3 space-y-2">
-        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-          <div className="clay-raised-sm relative flex h-10 w-full sm:w-auto min-w-0 sm:min-w-52 flex-1 items-center sm:max-w-sm">
-            <Search size={15} className="ml-3.5 shrink-0 text-muted-foreground" />
-            <input
-              ref={searchRef}
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder={`${t("filters.search")}  ( / )`}
-              aria-label={t("filters.search")}
-              className="h-full w-full bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground"
-            />
-            {searchTerm && (
+    <div className="clay-raised-sm bg-card/85 backdrop-blur-md rounded-[26px] p-3.5 sm:p-4 border border-border/40 space-y-3.5 no-print shadow-sm">
+      {/* Top Header Row: View Switcher Tabs & Quick Action Badges */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border/30 pb-3">
+        {/* View Switcher Tabs */}
+        {onViewChange && (
+          <div className="flex items-center gap-1 rounded-full bg-surface p-1" role="tablist" aria-label="Discovery View Modes">
+            {(
+              [
+                ["grid", <Grid3X3 key="g" size={14} />, "Discover"],
+                ["map", <MapIcon key="m" size={14} />, "3D Map"],
+                ["pulse", <Waves key="p" size={14} />, "Pulse Signal"],
+              ] as const
+            ).map(([v, icon, label]) => (
               <button
-                onClick={() => {
-                  setSearchTerm("");
-                  onFilters(set({ q: "" }));
-                }}
-                className="mr-2 text-xs text-muted-foreground hover:text-foreground"
-                aria-label="Clear search"
+                key={v}
+                role="tab"
+                aria-selected={view === v}
+                onClick={() => onViewChange(v)}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-full px-3 sm:px-4 h-8 text-xs font-bold transition-all",
+                  view === v
+                    ? "clay-primary clay-primary-pressed shadow"
+                    : "text-muted-foreground hover:text-foreground hover:bg-card/50"
+                )}
               >
-                ✕
+                {icon}
+                <span>{label}</span>
               </button>
-            )}
+            ))}
           </div>
+        )}
 
-          <Button variant="default" onClick={onOpenCity} aria-label={`${t("filters.city")}: ${cityLabel}`} className="max-w-56">
-            <MapPinIcon />
-            <span className="truncate">{cityLabel.split(",")[0]}</span>
-          </Button>
+        {/* Quick Action Badges */}
+        <div className="flex items-center gap-2 ml-auto">
+          {onMicroTrip && (
+            <button
+              onClick={onMicroTrip}
+              className="clay-raised-sm flex items-center gap-1.5 rounded-full px-3.5 h-8 text-xs font-bold text-foreground hover:text-primary transition-all"
+              title="Quick zero-stress micro itinerary for a short 2-hour window near you"
+            >
+              <Zap size={13} className="text-amber-500" />
+              <span>2h Micro-Trip</span>
+            </button>
+          )}
 
+          {onHostExperience && (
+            <button
+              onClick={onHostExperience}
+              className="clay-raised-sm flex items-center gap-1.5 rounded-full px-3.5 h-8 text-xs font-bold text-primary hover:bg-primary/10 transition-all border border-primary/25"
+              title="List your local tours, workshops, food experiences, or view traveler demand radar"
+            >
+              <Sparkles size={13} />
+              <span>Host / List</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Search & Sort Row */}
+      <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+        <div className="clay-raised-sm relative flex h-10 w-full sm:w-auto min-w-0 sm:min-w-64 flex-1 items-center sm:max-w-md bg-surface/50">
+          <Search size={15} className="ml-3.5 shrink-0 text-muted-foreground" />
+          <input
+            ref={searchRef}
+            value={filters.q}
+            onChange={(e) => onFilters(set({ q: e.target.value }))}
+            placeholder={`${t("filters.search")}  (press / to search)`}
+            aria-label={t("filters.search")}
+            className="h-full w-full bg-transparent px-3 text-xs sm:text-sm outline-none placeholder:text-muted-foreground font-medium"
+          />
+          {filters.q && (
+            <button
+              onClick={() => onFilters(set({ q: "" }))}
+              className="mr-2.5 text-xs text-muted-foreground hover:text-foreground"
+              aria-label="Clear search"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
           <select
             value={filters.sort}
             onChange={(e) => onFilters(set({ sort: e.target.value as Filters["sort"] }))}
             aria-label={t("filters.sort")}
-            className="clay-raised-sm h-10 px-3 text-sm outline-none cursor-pointer"
+            className="clay-raised-sm h-10 px-3 text-xs sm:text-sm font-semibold outline-none cursor-pointer"
           >
-            <option value="smart">✨ Smart</option>
-            <option value="popularity">🔥 Most loved</option>
+            <option value="smart">✨ Smart Rank</option>
+            <option value="popularity">🔥 Most Loved</option>
             <option value="distance">📍 Nearest</option>
-            <option value="price_asc">₹ Cheapest</option>
-            <option value="price_desc">₹₹ Priciest</option>
+            <option value="price_asc">₹ Lowest Spend</option>
+            <option value="price_desc">₹ Highest Spend</option>
             <option value="duration">⏱ Quickest</option>
-            <option value="sentiment">💬 Best sentiment</option>
+            <option value="sentiment">💬 Best Sentiment</option>
           </select>
 
           <Chip active={filters.localLens} onClick={() => onFilters(localLens)} title="Only places the community actually talks about">
@@ -135,34 +181,36 @@ export function FilterBar({
           </Chip>
 
           <Chip active={showAll} onClick={() => setShowAll(!showAll)} aria-expanded={showAll}>
-            All filters {showAll ? "▲" : "▼"}
+            Filters {showAll ? "▲" : "▼"}
           </Chip>
 
           <Button variant="ghost" size="sm" onClick={() => onFilters({ ...DEFAULT_FILTERS })} aria-label={t("filters.reset")}>
             {t("filters.reset")}
           </Button>
         </div>
+      </div>
 
-        <div className="flex gap-1.5 sm:gap-2 overflow-x-auto hide-scrollbar scroll-fade pb-0.5" role="group" aria-label={t("filters.categories")}>
-          {CATEGORIES.map((c) => (
-            <Chip
-              key={c}
-              active={filters.categories.includes(c)}
-              onClick={() =>
-                onFilters(
-                  set({
-                    categories: filters.categories.includes(c)
-                      ? filters.categories.filter((x) => x !== c)
-                      : [...filters.categories, c],
-                  }),
-                )
-              }
-            >
-              {CATEGORY_ICONS[c]}
-              {CATEGORY_LABEL[c].split(" ")[0]}
-            </Chip>
-          ))}
-        </div>
+      {/* Category Pills Row */}
+      <div className="flex gap-1.5 sm:gap-2 overflow-x-auto hide-scrollbar scroll-fade pt-0.5 pb-0.5" role="group" aria-label={t("filters.categories")}>
+        {CATEGORIES.map((c) => (
+          <Chip
+            key={c}
+            active={filters.categories.includes(c)}
+            onClick={() =>
+              onFilters(
+                set({
+                  categories: filters.categories.includes(c)
+                    ? filters.categories.filter((x) => x !== c)
+                    : [...filters.categories, c],
+                }),
+              )
+            }
+          >
+            {CATEGORY_ICONS[c]}
+            {CATEGORY_LABEL[c].split(" ")[0]}
+          </Chip>
+        ))}
+      </div>
 
         <AnimatePresence>
           {showAll && (
@@ -234,7 +282,6 @@ export function FilterBar({
             </motion.div>
           )}
         </AnimatePresence>
-      </div>
     </div>
   );
 }

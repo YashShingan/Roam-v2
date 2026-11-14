@@ -12,6 +12,14 @@ import { useRoam } from "@/lib/store";
 import { CardSkeletons, PlaceGrid, applyFilters } from "@/components/cards";
 import { CityDialog, DEFAULT_FILTERS, FilterBar } from "@/components/filters";
 import { Hero } from "@/components/hero";
+import { Navbar } from "@/components/navbar";
+import { TravelQuoteCard } from "@/components/travel-quote";
+import { HiddenGemsShowcase } from "@/components/hidden-gems-showcase";
+import { DesktopCompanion } from "@/components/desktop-companion";
+import { TravelVibesSection } from "@/components/travel-vibes-section";
+import { StatsStorySection } from "@/components/stats-story-section";
+import { ValuesSection } from "@/components/values-section";
+import { RadioPlayer } from "@/components/radio-player";
 import { DetailDialog } from "@/components/detail";
 import { PulseView } from "@/components/pulse";
 import { PlanSheet, type ReplanOptions } from "@/components/plan";
@@ -20,7 +28,8 @@ import { VoicePanel } from "@/components/voice";
 import { ProviderModal } from "@/components/provider-modal";
 import { recomputePlanMetrics } from "@/lib/planner";
 import { deriveStopPriceInfo } from "@/lib/price-engine";
-import { adaptPlanForWeather, trimPlanForLateRunning } from "@/lib/circumstance-adapter";
+import { adaptPlanForWeather, trimPlanForLateRunning, rescheduleDayPlan } from "@/lib/circumstance-adapter";
+import { startLiveScrape, pollJob } from "@/lib/live-backend";
 import { useTwinStore } from "@/lib/twin-store";
 import { speakWithCoordination } from "@/lib/voice-utils";
 import {
@@ -73,6 +82,7 @@ export default function Home() {
   const [detail, setDetail] = useState<Experience | null>(null);
   const [cityOpen, setCityOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
+  const [defaultPlanDays, setDefaultPlanDays] = useState<number>(1);
   const [providerOpen, setProviderOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
@@ -84,6 +94,7 @@ export default function Home() {
   // SSR hydration guard (React-documented pattern; no setState-in-effect)
 
   const saved = useRoam((s) => s.saved);
+  const toggleSaved = useRoam((s) => s.toggleSaved);
   const plan = useRoam((s) => s.plan);
   const setPlan = useRoam((s) => s.setPlan);
   const setLastCity = useRoam((s) => s.setLastCity);
@@ -237,6 +248,8 @@ export default function Home() {
     }
   }, [city, plan, setPlan]);
 
+  const replanRef = useRef<(req: ReplanOptions & { budget?: number }) => Promise<void>>(async () => {});
+
   const replan = useCallback(
     async (
       req: ReplanOptions & { budget?: number },
@@ -277,10 +290,46 @@ export default function Home() {
             persona: req.persona,
             groupSize: req.groupSize,
             accessibleOnly: req.accessibleOnly,
+            startHour: req.startHour,
+            endHour: req.endHour,
           }),
         });
         const j = (await res.json()) as { plan?: TripPlan; error?: string };
-        if (!res.ok || !j.plan) throw new Error(j.error ?? "planning failed");
+        if (!res.ok || !j.plan) {
+          if (res.status === 404 || j.error?.toLowerCase().includes("no places")) {
+            toast.info(
+              `This is the first time I'm searching for ${city}! Harvesting authentic spots now — give me just a moment…`,
+              { duration: 8000 },
+            );
+            try {
+              const scrape = await startLiveScrape(city);
+              let activeJobId = scrape.job_id;
+              let attempts = 0;
+              const pollInterval = setInterval(async () => {
+                attempts++;
+                if (attempts > 30) {
+                  clearInterval(pollInterval);
+                  return;
+                }
+                const st = await pollJob(activeJobId, city);
+                if (st.job_id !== activeJobId) activeJobId = st.job_id;
+                if (st.status === "done" || (st.result?.stored && st.result.stored > 0)) {
+                  clearInterval(pollInterval);
+                  await placesQuery.refetch();
+                  toast.success(`Discovered ${st.result?.stored ?? "authentic"} spots for ${city}! Building your route…`);
+                  void replanRef.current(req);
+                } else if (st.status === "error") {
+                  clearInterval(pollInterval);
+                  toast.error(`Auto-harvest: ${st.error || "Could not retrieve places"}`);
+                }
+              }, 2500);
+            } catch (err) {
+              toast.error(err instanceof Error ? err.message : "Auto-discovery failed");
+            }
+            return;
+          }
+          throw new Error(j.error ?? "planning failed");
+        }
         setPlan(j.plan);
         setPlanOpen(true);
         if (typeof window !== "undefined") {
@@ -301,15 +350,99 @@ export default function Home() {
         toast.error(e instanceof Error ? e.message : "Planning failed");
       }
     },
-    [city, setPlan, filters.categories, filters.budget],
+    [city, setPlan, filters.categories, filters.budget, voiceOpen, placesQuery],
+  );
+
+  useEffect(() => {
+    replanRef.current = replan;
+  }, [replan]);
+
+  const handleTriggerLiveScrape = useCallback(
+    async (targetCity?: string) => {
+      const c = targetCity || city;
+      toast.loading(`Harvesting live authentic spots for ${c}…`, { id: `scrape-${c}` });
+      try {
+        const job = await startLiveScrape(c);
+        let attempts = 0;
+        let activeJobId = job.job_id;
+        const interval = setInterval(async () => {
+          attempts++;
+          if (attempts > 30) {
+            clearInterval(interval);
+            toast.dismiss(`scrape-${c}`);
+            return;
+          }
+          const st = await pollJob(activeJobId, c);
+          if (st.job_id !== activeJobId) activeJobId = st.job_id;
+          if (st.status === "done" || (st.result?.stored && st.result.stored > 0)) {
+            clearInterval(interval);
+            toast.dismiss(`scrape-${c}`);
+            await placesQuery.refetch();
+            toast.success(`Harvest complete! Added ${st.result?.stored ?? ""} places for ${c}.`);
+          } else if (st.status === "error") {
+            clearInterval(interval);
+            toast.dismiss(`scrape-${c}`);
+            toast.error(`Live scrape: ${st.error || "Failed"}`);
+          }
+        }, 2500);
+      } catch (e) {
+        toast.dismiss(`scrape-${c}`);
+        toast.error(e instanceof Error ? e.message : "Live scrape failed");
+      }
+    },
+    [city, placesQuery],
   );
 
   const applyStopMutation = (a: Action): void => {
     const current = useRoam.getState().plan;
+    if (a.type === "reschedule_day" && current) {
+      const dayIdx = Math.max(0, Math.min(a.day - 1, current.days.length - 1));
+      const res = rescheduleDayPlan(current, dayIdx, a.maxHours, {
+        startHour: a.startHour,
+        endHour: a.endHour,
+      });
+      setPlan(res.plan);
+      setPlanOpen(true);
+      toast.success(`Day ${a.day} rescheduled to ${a.maxHours}h max (${res.plan.days[dayIdx].stops.length} stops)`);
+      if (res.plan.voiceSummary && !voiceOpen) {
+        speakWithCoordination(`Rescheduled Day ${a.day} to fit your ${a.maxHours} hour limit.`, "en-IN");
+      }
+      return;
+    }
     if (a.type === "add_stop") {
-      const target = places.find((p) => p.name.toLowerCase().includes(a.name.toLowerCase()));
+      let target = places.find(
+        (p) =>
+          p.name.toLowerCase().includes(a.name.toLowerCase()) ||
+          a.name.toLowerCase().includes(p.name.toLowerCase()),
+      );
+
+      // If exact place name not found, search by category / semantic role if specified
       if (!target) {
-        toast.message(`No place called “${a.name}” in the current results.`);
+        const existingNames = new Set(
+          current?.days.flatMap((d) => d.stops.map((s) => s.name.toLowerCase())) ?? [],
+        );
+        const low = a.name.toLowerCase();
+        let desiredCat: (typeof places)[number]["category"] | null = null;
+        if (/breakfast|cafe|chai|tea|bakery|coffee|food|lunch|dinner|restaurant|eat|misal/i.test(low))
+          desiredCat = "food";
+        else if (/culture|history|fort|palace|museum|temple|monument/i.test(low))
+          desiredCat = "culture";
+        else if (/nature|park|garden|lake|hill|waterfall/i.test(low)) desiredCat = "nature";
+        else if (/market|bazaar|bazar|shopping/i.test(low)) desiredCat = "market";
+        else if (/adventure|trek|hike/i.test(low)) desiredCat = "adventure";
+
+        if (desiredCat) {
+          target = places.find(
+            (p) => p.category === desiredCat && !existingNames.has(p.name.toLowerCase()),
+          );
+        }
+        if (!target) {
+          target = places.find((p) => !existingNames.has(p.name.toLowerCase()));
+        }
+      }
+
+      if (!target) {
+        toast.message(`No matching place found for “${a.name}”.`);
         return;
       }
       if (!current) {
@@ -365,7 +498,13 @@ export default function Home() {
       setPlan(recomputePlanMetrics(next, { reslot: true }));
       setPlanOpen(true);
       const slotDesc = a.slot ? ` (${a.slot})` : "";
-      toast.success(`${target.name} added to Day ${targetDayIdx + 1} route${slotDesc}`);
+      toast.success(target.name, {
+        description: `Added to Day ${targetDayIdx + 1} route${slotDesc} · Balanced with fatigue pacing`,
+        action: {
+          label: "View Route",
+          onClick: () => setPlanOpen(true),
+        },
+      });
     }
     if (a.type === "move_stop" && current) {
       const next: TripPlan = structuredClone(current);
@@ -495,20 +634,79 @@ export default function Home() {
         }
       }
 
-      if (!stopAObj || !stopBObj || dayAIdx === -1 || dayBIdx === -1) {
-        toast.message(`Couldn't locate both "${a.stopA}" and "${a.stopB}" to swap.`);
+      // Case 1: Both stops are already in the active itinerary -> Swap positions
+      if (stopAObj && stopBObj && dayAIdx !== -1 && dayBIdx !== -1) {
+        next.days[dayAIdx].stops[stopAIdx] = stopBObj;
+        next.days[dayBIdx].stops[stopBIdx] = stopAObj;
+
+        const recomputed = recomputePlanMetrics(next, { reslot: true });
+        setPlan(recomputed);
+        setPlanOpen(true);
+        toast.success(
+          `Swapped "${stopAObj.name}" (Day ${dayAIdx + 1}) with "${stopBObj.name}" (Day ${dayBIdx + 1})`,
+        );
         return;
       }
 
-      next.days[dayAIdx].stops[stopAIdx] = stopBObj;
-      next.days[dayBIdx].stops[stopBIdx] = stopAObj;
+      // Case 2: stopA is in the itinerary, but stopB is a place from the city catalog or a generic request
+      if (stopAObj && dayAIdx !== -1 && stopAIdx !== -1) {
+        const existingNames = new Set(
+          next.days.flatMap((d) => d.stops.map((s) => s.name.toLowerCase())),
+        );
+        let replacementPlace = places.find(
+          (p) =>
+            (p.name.toLowerCase().includes(queryB) || queryB.includes(p.name.toLowerCase())) &&
+            !existingNames.has(p.name.toLowerCase()),
+        );
 
-      const recomputed = recomputePlanMetrics(next, { reslot: true });
-      setPlan(recomputed);
-      setPlanOpen(true);
-      toast.success(
-        `Swapped "${stopAObj.name}" (Day ${dayAIdx + 1}) with "${stopBObj.name}" (Day ${dayBIdx + 1})`,
-      );
+        if (!replacementPlace) {
+          // If queryB is "some other place", "another place", "something else", or not found by exact name:
+          // Pick a matching authentic place of the same category not already in the plan
+          replacementPlace = places.find(
+            (p) =>
+              p.category === stopAObj.category &&
+              !existingNames.has(p.name.toLowerCase()) &&
+              p.name.toLowerCase() !== stopAObj.name.toLowerCase(),
+          );
+        }
+
+        if (!replacementPlace) {
+          // Pick any top-rated unvisited place
+          replacementPlace = places.find((p) => !existingNames.has(p.name.toLowerCase()));
+        }
+
+        if (replacementPlace) {
+          const priceInfo = deriveStopPriceInfo(replacementPlace);
+          const newStop: (typeof next.days)[number]["stops"][number] = {
+            experienceId: replacementPlace.id,
+            name: replacementPlace.name,
+            category: replacementPlace.category,
+            slotStart: stopAObj.slotStart,
+            slotEnd: stopAObj.slotEnd,
+            travelMinFromPrev: stopAObj.travelMinFromPrev,
+            lat: replacementPlace.lat,
+            lon: replacementPlace.lon,
+            durationMinutes: replacementPlace.durationMinutes,
+            pricePerPerson: priceInfo.pricePerPerson,
+            priceBasis: priceInfo.priceBasis,
+            priceMin: priceInfo.priceMin,
+            priceMax: priceInfo.priceMax,
+            priceQuote: priceInfo.priceQuote,
+            imageUrl: replacementPlace.imageUrl,
+            note: `Replaced ${stopAObj.name}`,
+          };
+          next.days[dayAIdx].stops[stopAIdx] = newStop;
+          const recomputed = recomputePlanMetrics(next, { reslot: true });
+          setPlan(recomputed);
+          setPlanOpen(true);
+          toast.success(
+            `Swapped "${stopAObj.name}" with "${replacementPlace.name}" in Day ${dayAIdx + 1}`,
+          );
+          return;
+        }
+      }
+
+      toast.message(`Couldn't locate "${a.stopA}" in your current plan to swap.`);
     }
     if (a.type === "remove_stop" && current) {
       const next: TripPlan = structuredClone(current);
@@ -559,7 +757,9 @@ export default function Home() {
       for (const a of actions) {
         switch (a.type) {
           case "set_city":
-            selectCity(a.city, a.city);
+            if (a.city && a.city.toLowerCase() !== "like" && a.city.length >= 3) {
+              selectCity(a.city, a.city);
+            }
             break;
           case "apply_filters":
             setFilters((f) => ({
@@ -587,6 +787,8 @@ export default function Home() {
               persona: a.persona,
               timeMode: a.timeMode,
               startAnchor: a.startAnchor,
+              startHour: a.startHour,
+              endHour: a.endHour,
             });
             setPlanOpen(true);
             break;
@@ -686,6 +888,7 @@ export default function Home() {
           case "move_stop":
           case "swap_stops":
           case "reorder":
+          case "reschedule_day":
             applyStopMutation(a);
             break;
         }
@@ -725,11 +928,24 @@ export default function Home() {
   const stopsCount = plan?.days.reduce((a, d) => a + d.stops.length, 0) ?? 0;
 
   return (
-    <main className="pb-28 sm:pb-24">
+    <main className="pb-36 sm:pb-44">
       <ScrollProgress />
       <OfflineBanner />
       {confettiAt && <ConfettiBurst x={confettiAt.x} y={confettiAt.y} />}
 
+      {/* ── Top Navigation Bar ────────────────────────────────────────────── */}
+      <Navbar
+        currentCity={city}
+        cityLabel={placesQuery.data?.cityLabel ?? city}
+        onOpenCity={() => setCityOpen(true)}
+        onSelectCity={(c, label) => selectCity(c, label)}
+        onOpenVoice={() => setVoiceOpen(true)}
+        onOpenPlan={() => setPlanOpen(true)}
+        onOpenHealth={() => setHealthOpen(true)}
+        planStopsCount={stopsCount}
+      />
+
+      {/* ── Hero Section with Destination & 1-7 Day Duration Selector ─────── */}
       <ErrorBoundary label="Hero">
         <Hero
           cityLabel={placesQuery.data?.cityLabel ?? city}
@@ -738,72 +954,61 @@ export default function Home() {
           sourcesOk={healthQuery.data?.collectors.filter((c) => c.ok).length ?? 0}
           sourcesTotal={healthQuery.data?.collectors.length ?? 0}
           onOpenCity={() => setCityOpen(true)}
+          onOpenPlanner={(days) => {
+            setDefaultPlanDays(days || 1);
+            setPlanOpen(true);
+          }}
+          onQuickSearch={(q) => setFilters((f) => ({ ...f, q }))}
         />
       </ErrorBoundary>
 
-      <FilterBar
-        city={city}
-        cityLabel={placesQuery.data?.cityLabel ?? city}
-        filters={filters}
-        onFilters={setFilters}
-        onOpenCity={() => setCityOpen(true)}
-      />
-
-      <div className="mx-auto max-w-6xl px-3 sm:px-6 pt-4 sm:pt-5">
-        {/* view switch & quick actions */}
-        <div className="mb-4 sm:mb-5 flex flex-col sm:flex-row items-center justify-between gap-2.5">
-          <div className="flex w-full sm:w-max justify-center sm:justify-start gap-1 sm:gap-1.5 rounded-full clay-dock p-1 sm:p-1.5" role="tablist" aria-label="Views">
-            {(
-              [
-                ["grid", <Grid3X3 key="g" size={15} />, "Discover"],
-                ["map", <MapIcon key="m" size={15} />, "Map"],
-                ["pulse", <Waves key="p" size={15} />, "Pulse"],
-              ] as const
-            ).map(([v, icon, label]) => (
-              <button
-                key={v}
-                role="tab"
-                aria-selected={view === v}
-                onClick={() => setView(v)}
-                className={cn(
-                  "flex items-center gap-1 sm:gap-1.5 rounded-full px-3 sm:px-4 h-8 sm:h-9 text-[12px] sm:text-[13px] font-bold transition-all",
-                  view === v ? "clay-primary clay-primary-pressed" : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {icon} {label}
-              </button>
-            ))}
+      {/* ── Visual Showcase & Travel Philosophy Row ──────────────────────── */}
+      <div className="mx-auto max-w-7xl 2xl:max-w-[1600px] px-3 sm:px-6 lg:px-8 space-y-8 sm:space-y-10">
+        <div className="grid grid-cols-1 lg:grid-cols-3 2xl:grid-cols-4 gap-4 sm:gap-5 items-stretch">
+          <div className="lg:col-span-1 flex flex-col">
+            <TravelQuoteCard
+              cityName={placesQuery.data?.cityLabel ?? city}
+              className="h-full flex flex-col justify-between"
+            />
           </div>
-
-          <div className="flex w-full sm:w-auto items-center justify-center gap-2 overflow-x-auto hide-scrollbar pb-0.5">
-            <button
-              onClick={() =>
-                replan({
-                  days: 1,
-                  hoursPerDay: 2,
-                  strictCategories: false,
-                  timeMode: "capped",
-                  persona: "solo",
-                })
-              }
-              className="clay-raised-sm flex items-center gap-1.5 rounded-full px-3.5 h-8 sm:h-9 text-xs font-bold text-foreground hover:text-primary transition-all shrink-0"
-              title="Quick zero-stress micro itinerary for a short 2-hour window near you"
-            >
-              <span>⚡ 2h Micro-Trip</span>
-            </button>
-            <button
-              onClick={() => setProviderOpen(true)}
-              className="clay-raised-sm flex items-center gap-1.5 rounded-full px-3.5 h-8 sm:h-9 text-xs font-bold text-primary hover:bg-primary/10 transition-all border border-primary/25 shrink-0"
-              title="List your local tours, workshops, food experiences, or view traveler demand radar"
-            >
-              <span>🌟 Host Experience</span>
-            </button>
+          <div className="lg:col-span-2 2xl:col-span-3">
+            <HiddenGemsShowcase
+              places={places}
+              cityName={placesQuery.data?.cityLabel ?? city}
+              onOpenPlace={(e) => setDetail(e)}
+              onAddToTrip={(e) => {
+                applyStopMutation({ type: "add_stop", name: e.name });
+              }}
+            />
           </div>
         </div>
+      </div>
+
+      {/* ── Main Discovery Stream with Sticky Desktop Companion ───────────── */}
+      <div className="mx-auto max-w-7xl 2xl:max-w-[1600px] px-3 sm:px-6 lg:px-8 pt-6 sm:pt-8">
+        <FilterBar
+          city={city}
+          cityLabel={placesQuery.data?.cityLabel ?? city}
+          filters={filters}
+          onFilters={setFilters}
+          onOpenCity={() => setCityOpen(true)}
+          view={view}
+          onViewChange={setView}
+          onMicroTrip={() =>
+            replan({
+              days: 1,
+              hoursPerDay: 2,
+              strictCategories: false,
+              timeMode: "capped",
+              persona: "solo",
+            })
+          }
+          onHostExperience={() => setProviderOpen(true)}
+        />
 
         {placesQuery.data?.pending && (
           <div
-            className="mb-4 sm:mb-5 flex items-center gap-3 clay-raised-sm px-3 sm:px-4 py-2.5 sm:py-3 text-[13px] sm:text-sm text-muted-foreground"
+            className="mt-4 mb-4 sm:mb-5 flex items-center gap-3 clay-raised-sm px-3 sm:px-4 py-2.5 sm:py-3 text-[13px] sm:text-sm text-muted-foreground"
             role="status"
           >
             <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-primary border-t-transparent" />
@@ -824,85 +1029,129 @@ export default function Home() {
           </div>
         )}
 
-        <ErrorBoundary label="Place grid">
-          {view === "grid" && (
-            <>
-              {placesQuery.isLoading ? (
-                <CardSkeletons />
-              ) : placesQuery.isError ? (
-                <div className="clay-raised mx-auto max-w-md p-8 text-center" role="alert">
-                  <div className="text-4xl">📡</div>
-                  <p className="mt-3 font-bold">{(placesQuery.error as Error).message}</p>
-                  <p className="mt-1 text-sm text-muted-foreground">The open APIs degraded. Retry — Roam degrades gracefully, never white-screens.</p>
-                  <Button variant="primary" className="mt-4" onClick={() => void placesQuery.refetch()}>
-                    Retry
-                  </Button>
-                </div>
-              ) : (
+        <div className="w-full flex flex-col lg:flex-row gap-6 lg:gap-8 items-stretch mt-6 sm:mt-8">
+          <div className="w-full flex-1 min-w-0">
+            <ErrorBoundary label="Place grid">
+              {view === "grid" && (
                 <>
-                  <p className="mb-3 text-[13px] text-muted-foreground" aria-live="polite">
-                    {filtered.length} of {places.length} places · sorted by {filters.sort === "smart" ? "community signal" : filters.sort.replaceAll("_", " ")}
-                    {placesQuery.data?.degraded && " · ⚠️ some sources are down, results may be thinner"}
-                  </p>
-                  <PlaceGrid
-                    places={filtered}
-                    onOpen={(e) => setDetail(e)}
-                    emptyMessage={
-                      placesQuery.data?.pending
-                        ? `Scanning live sources for ${city} — first places land here in seconds.`
-                        : undefined
-                    }
-                  />
-                  <div className="mt-6">
-                    <RecentStrip places={places} onOpen={(e) => setDetail(e)} />
-                  </div>
+                  {placesQuery.isLoading ? (
+                    <CardSkeletons />
+                  ) : placesQuery.isError ? (
+                    <div className="clay-raised mx-auto max-w-md p-8 text-center" role="alert">
+                      <div className="text-4xl">📡</div>
+                      <p className="mt-3 font-bold">{(placesQuery.error as Error).message}</p>
+                      <p className="mt-1 text-sm text-muted-foreground">The open APIs degraded. Retry — Roam degrades gracefully, never white-screens.</p>
+                      <Button variant="primary" className="mt-4" onClick={() => void placesQuery.refetch()}>
+                        Retry
+                      </Button>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="mb-3 text-[13px] text-muted-foreground" aria-live="polite">
+                        {filtered.length} of {places.length} places · sorted by {filters.sort === "smart" ? "community signal" : filters.sort.replaceAll("_", " ")}
+                        {placesQuery.data?.degraded && " · ⚠️ some sources are down, results may be thinner"}
+                      </p>
+                      <PlaceGrid
+                        places={filtered}
+                        onOpen={(e) => setDetail(e)}
+                        cityName={placesQuery.data?.cityLabel ?? city}
+                        onScrape={() => void handleTriggerLiveScrape(city)}
+                        emptyMessage={
+                          placesQuery.data?.pending
+                            ? `Scanning live sources for ${city} — first places land here in seconds.`
+                            : undefined
+                        }
+                      />
+                      <div className="mt-6">
+                        <RecentStrip places={places} onOpen={(e) => setDetail(e)} />
+                      </div>
+                    </>
+                  )}
                 </>
               )}
-            </>
-          )}
 
-          {view === "map" && (
-            <MapView
-              places={filtered}
-              center={{ lat: placesQuery.data?.lat ?? 19, lon: placesQuery.data?.lon ?? 72.8 }}
-              selectedId={detail?.id ?? null}
-              onSelect={(e) => setDetail(e)}
-              planStops={plan?.days.flatMap((d) => d.stops) ?? []}
-              startAnchor={plan?.startAnchor ?? null}
-              fitRouteBounds={!!plan}
-              savedIds={saved}
-            />
-          )}
+              {view === "map" && (
+                <MapView
+                  places={filtered}
+                  center={{ lat: placesQuery.data?.lat ?? 19, lon: placesQuery.data?.lon ?? 72.8 }}
+                  selectedId={detail?.id ?? null}
+                  onSelect={(e) => setDetail(e)}
+                  planStops={plan?.days.flatMap((d) => d.stops) ?? []}
+                  startAnchor={plan?.startAnchor ?? null}
+                  fitRouteBounds={!!plan}
+                  savedIds={saved}
+                />
+              )}
 
-          {view === "pulse" && (
-            <PulseView
-              stats={statsQuery.data}
-              places={places}
-              onBarClick={(name) => setFilters((f) => ({ ...f, q: name, localLens: true }))}
-              onPieClick={(source) => toast.message(`Filtering by ${source} isn't lossy — search instead: try its places on the grid.`)}
-            />
-          )}
-        </ErrorBoundary>
+              {view === "pulse" && (
+                <PulseView
+                  stats={statsQuery.data}
+                  places={places}
+                  onBarClick={(name) => setFilters((f) => ({ ...f, q: name, localLens: true }))}
+                  onPieClick={(source) => toast.message(`Filtering by ${source} isn't lossy — search instead: try its places on the grid.`)}
+                />
+              )}
+            </ErrorBoundary>
+          </div>
+
+          {/* Sticky Desktop Companion Cockpit */}
+          <DesktopCompanion
+            city={city}
+            cityLabel={placesQuery.data?.cityLabel ?? city}
+            places={places}
+            savedIds={saved}
+            weather={weatherQuery.data}
+            plan={plan}
+            cityCenter={placesQuery.data ? { lat: placesQuery.data.lat, lon: placesQuery.data.lon } : undefined}
+            activeCategory={filters.categories[0] ?? null}
+            onOpenPlace={(e) => setDetail(e)}
+            onOpenPlan={() => setPlanOpen(true)}
+            onOpenMap={() => setView("map")}
+            onSelectCategory={(cat) => setFilters((f) => ({ ...f, categories: cat ? [cat] : [] }))}
+            onQuickPlan={(days) => {
+              setDefaultPlanDays(days);
+              setPlanOpen(true);
+            }}
+            onToggleSave={(id) => toggleSaved(id)}
+          />
+        </div>
+
+        {/* ── Curated Escapes & Smart Trip Builder Section ───────────────── */}
+        <div className="mt-12 sm:mt-16">
+          <TravelVibesSection
+            cityName={placesQuery.data?.cityLabel ?? city}
+            onSelectCategory={(cat) => setFilters((f) => ({ ...f, categories: [cat] }))}
+            onOpenPlanner={(days) => {
+              setDefaultPlanDays(days || 2);
+              setPlanOpen(true);
+            }}
+            onOpenVoice={() => setVoiceOpen(true)}
+            onOpenMap={() => setView("map")}
+          />
+        </div>
+
+        {/* ── Why Travelers Love Roam / 4-Stat Counter Section ───────────── */}
+        <div className="mt-10 sm:mt-14">
+          <StatsStorySection
+            cityName={placesQuery.data?.cityLabel ?? city}
+            stats={statsQuery.data}
+            sourcesCount={healthQuery.data?.collectors.length ?? 13}
+          />
+        </div>
+
+        {/* ── Values & Open Data Trust Section ───────────────────────────── */}
+        <div className="mt-10 sm:mt-14">
+          <ValuesSection />
+        </div>
       </div>
 
       <Attribution />
 
-      {/* floating dock */}
+      {/* ── Floating Dock (Plan My Day opens Route Builder) ─────────────── */}
       <div className="clay-dock fixed bottom-3 sm:bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2 py-1 sm:py-1.5 no-print safe-bottom">
         <Button
           variant="primary"
-          onClick={() =>
-            plan
-              ? setPlanOpen(true)
-              : void replan({
-                  days: 1,
-                  hoursPerDay: 8,
-                  interests: filters.categories.length > 0 ? filters.categories : undefined,
-                  strictCategories: true,
-                  selectedPlaceIds: saved.length > 0 ? saved : undefined,
-                  timeMode: "recommended",
-                })
-          }
+          onClick={() => setPlanOpen(true)}
           aria-label="Day plan"
         >
           <CalendarDays size={15} />
@@ -923,7 +1172,7 @@ export default function Home() {
         </Button>
       </div>
 
-      {/* overlays */}
+      {/* ── Overlays & Modals ───────────────────────────────────────────── */}
       <CityDialog open={cityOpen} onClose={() => setCityOpen(false)} onSelect={selectCity} />
       <DetailDialog
         exp={detail}
@@ -947,7 +1196,9 @@ export default function Home() {
         cityCenter={
           placesQuery.data ? { lat: placesQuery.data.lat, lon: placesQuery.data.lon } : undefined
         }
+        defaultDays={defaultPlanDays}
         onOpenVoice={() => setVoiceOpen(true)}
+        onOpenHealth={() => setHealthOpen(true)}
       />
       <CompareSheet open={compareOpen} onClose={() => setCompareOpen(false)} places={places} onOpenPlace={(e) => setDetail(e)} />
       <CompareTray places={places} onOpen={() => setCompareOpen(true)} />
@@ -982,6 +1233,10 @@ export default function Home() {
       />
       <KeyboardHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
 
+      {/* ── Ambient Indian Radio Player (Keyless Open-Access Stations) ──── */}
+      <RadioPlayer cityName={placesQuery.data?.cityLabel ?? city} />
+
+      {/* ── 3D Interactive WebGL Mascot (Roamy) ─────────────────────────── */}
       {mounted && (
         <MascotWidget
           city={placesQuery.data?.cityLabel ?? city}
@@ -1002,7 +1257,6 @@ export default function Home() {
 }
 
 function ConfettiBurst({ x, y }: { x: number; y: number }) {
-  // random offsets are drawn once per burst and frozen — never during render
   const [pieces] = useState(() =>
     Array.from({ length: 26 }, (_, i) => ({
       angle: (i / 26) * Math.PI * 2,

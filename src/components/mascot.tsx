@@ -187,59 +187,7 @@ export function MascotWidget({
     return () => window.removeEventListener("resize", checkMobile);
   }, [fetchGroqThought]);
 
-  // 3. Autonomous Roaming Interval (Every 28–42 seconds glide to safe anchor)
-  useEffect(() => {
-    if (!ready || isMinimized) return;
-
-    const interval = setInterval(() => {
-      // Do not roam if user dragged recently (< 60s ago) or currently dragging
-      if (Date.now() < userPausedUntilRef.current || dragRef.current.isDragging) {
-        return;
-      }
-
-      // Safe anchor positions on the screen
-      const anchors = [
-        { x: window.innerWidth - 220, y: window.innerHeight - 300 }, // Bottom-Right
-        { x: window.innerWidth - 210, y: Math.max(140, Math.floor(window.innerHeight * 0.42)) }, // Mid-Right
-        { x: 35, y: window.innerHeight - 280 }, // Bottom-Left
-        { x: Math.max(20, window.innerWidth - 380), y: 90 }, // Top-Right below navbar
-      ];
-
-      // Pick an anchor distant from current position
-      const candidates = anchors.filter(
-        (a) => Math.hypot(a.x - posRef.current.x, a.y - posRef.current.y) > 120
-      );
-      const nextAnchor = candidates[Math.floor(Math.random() * candidates.length)] || anchors[0];
-
-      targetPosRef.current = {
-        x: Math.max(10, Math.min(window.innerWidth - 200, nextAnchor.x)),
-        y: Math.max(10, Math.min(window.innerHeight - 240, nextAnchor.y)),
-      };
-
-      // Fetch a fresh witty observation upon roaming
-      void fetchGroqThought("idle");
-    }, 32000);
-
-    return () => clearInterval(interval);
-  }, [ready, isMinimized, fetchGroqThought]);
-
-  // 4. Day Plan Sneak-In Reaction (Peeks beside Day Planner when opened)
-  useEffect(() => {
-    if (!ready || isMinimized) return;
-
-    if (isPlanOpen) {
-      // Glide over to peek next to the maximized/open Day Planner drawer
-      const sneakX = Math.max(20, window.innerWidth - 480);
-      const sneakY = 120;
-
-      targetPosRef.current = {
-        x: Math.max(10, Math.min(window.innerWidth - 200, sneakX)),
-        y: sneakY,
-      };
-
-      void fetchGroqThought("day_plan_open");
-    }
-  }, [isPlanOpen, ready, isMinimized, fetchGroqThought]);
+  // 3. Calm Stationary Anchor: Bot remains independently anchored at bottom-right corner without jumping across the screen.
 
   // 5. Smooth Spring Position Lerp Frame Loop
   useEffect(() => {
@@ -753,83 +701,7 @@ export function MascotWidget({
           role="region"
           aria-label="3D Mascot Companion Roamy"
         >
-          {/* Smart Groq Thought Bubble (Positioned absolutely so toggling never shifts the 3D model) */}
-          <AnimatePresence mode="wait">
-            {bubbleVisible && currentThought && (
-              <motion.div
-                key={currentThought}
-                data-no-drag="true"
-                onPointerDown={(e) => e.stopPropagation()}
-                onPointerUp={(e) => e.stopPropagation()}
-                initial={{ opacity: 0, y: isNearTop ? -6 : 6, scale: 0.92 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: isNearTop ? -6 : 6, scale: 0.92 }}
-                transition={{ duration: 0.22, ease: "easeOut" }}
-                className={cn(
-                  "absolute z-10 w-max max-w-[170px] rounded-2xl bg-card/95 p-2 text-xs shadow-xl backdrop-blur-md border border-border/60 pointer-events-auto",
-                  isNearTop ? "top-full mt-2" : "bottom-full mb-2",
-                  isNearRight
-                    ? "right-0"
-                    : isNearLeft
-                    ? "left-0"
-                    : "left-1/2 -translate-x-1/2"
-                )}
-              >
-                {/* Dismiss button */}
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onPointerUp={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setBubbleVisible(false);
-                  }}
-                  className="absolute right-2 top-2 text-muted-foreground hover:text-foreground transition-colors p-0.5 rounded cursor-pointer"
-                  aria-label="Dismiss message"
-                >
-                  <X size={12} />
-                </button>
-
-                <p className="pr-3 leading-relaxed text-foreground font-semibold text-[10.5px] sm:text-[11px]">
-                  {currentThought}
-                </p>
-
-                {thoughtAction && (
-                  <button
-                    type="button"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onPointerUp={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (thoughtAction.prompt) {
-                        onSelectPrompt?.(thoughtAction.prompt);
-                      }
-                    }}
-                    className="mt-2 flex items-center gap-1 rounded-full bg-primary/15 hover:bg-primary/25 border border-primary/30 px-2.5 py-1 text-[10px] font-bold text-primary transition-all cursor-pointer"
-                  >
-                    <Sparkles size={10} />
-                    <span>{thoughtAction.text}</span>
-                  </button>
-                )}
-
-                {/* Speech Bubble Tail */}
-                <div
-                  className={cn(
-                    "absolute h-3 w-3 rotate-45 bg-card/95",
-                    isNearTop
-                      ? "-top-1.5 border-l border-t border-border/60"
-                      : "-bottom-1.5 border-r border-b border-border/60",
-                    isNearRight
-                      ? "right-8"
-                      : isNearLeft
-                      ? "left-8"
-                      : "left-1/2 -translate-x-1/2"
-                  )}
-                />
-              </motion.div>
-            )}
-          </AnimatePresence>
-
+          {/* Thought bubble popup omitted per user request */}
           {/* Three.js Canvas Container */}
           <div className="relative w-[110px] h-[96px]">
             <div ref={containerRef} className="h-full w-full pointer-events-none" />

@@ -219,6 +219,8 @@ export interface TripPlan {
   transportMode?: TransportMode;
   timeMode?: TimeMode;
   startAnchor?: StartAnchor;
+  startHour?: number;
+  endHour?: number;
   selectedCategories?: Category[];
   shareUrl: string;
   votes?: Record<string, number>;
@@ -263,6 +265,8 @@ export type Action =
       persona?: TravelerPersona;
       startAnchor?: Omit<StartAnchor, "lat" | "lon"> & { lat?: number; lon?: number };
       timeMode?: TimeMode;
+      startHour?: number;
+      endHour?: number;
     }
   | { type: "add_stop"; name: string; day?: number; slot?: TargetSlot }
   | { type: "remove_stop"; name: string; day?: number }
@@ -275,6 +279,7 @@ export type Action =
   | { type: "navigate_to"; name: string }
   | { type: "adapt_weather"; condition: "rain" | "heat" }
   | { type: "running_late"; delayMinutes?: number }
+  | { type: "reschedule_day"; day: number; maxHours: number; startHour?: number; endHour?: number }
   | { type: "twin_simulate"; rainMm?: number; condition?: string }
   | { type: "answer"; topic: "weather" | "best_time" | "price" | "crowd"; about?: string };
 

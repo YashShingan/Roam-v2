@@ -36,6 +36,8 @@ const Body = z.object({
   persona: z.enum(["solo", "couple", "family", "group"]).optional(),
   groupSize: z.number().int().min(1).max(50).optional(),
   accessibleOnly: z.boolean().optional(),
+  startHour: z.number().min(0).max(24).optional(),
+  endHour: z.number().min(0).max(24).optional(),
 });
 
 export async function POST(req: Request) {
@@ -47,7 +49,7 @@ export async function POST(req: Request) {
     });
     if (places.length === 0) {
       return NextResponse.json(
-        { error: `No places found for ${body.city} yet — try a larger nearby city.` },
+        { error: `No places indexed for ${body.city} yet. Click '⚡ Run Live Scrape' in the planner or header to index spots.` },
         { status: 404 },
       );
     }
@@ -82,6 +84,8 @@ export async function POST(req: Request) {
       persona: body.persona,
       groupSize: body.groupSize,
       accessibleOnly: body.accessibleOnly,
+      startHour: body.startHour,
+      endHour: body.endHour,
     });
     await saveTrip(plan);
     return NextResponse.json({ plan });

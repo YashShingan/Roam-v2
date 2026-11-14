@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { adaptPlanForWeather, trimPlanForLateRunning, isOutdoorExperience, isCoveredIndoorExperience } from "@/lib/circumstance-adapter";
+import { adaptPlanForWeather, trimPlanForLateRunning, rescheduleDayPlan, isOutdoorExperience, isCoveredIndoorExperience } from "@/lib/circumstance-adapter";
+import { extractCity, extractTimeWindow } from "@/lib/nlu";
 import { matchesWakeWord, cleanVoiceTranscript, extractWakeCommand } from "@/lib/voice-utils";
 import type { Experience, TripPlan } from "@/lib/types";
 
@@ -358,6 +359,24 @@ describe("Circumstance Adapter & Agent Replanning", () => {
         dayB: 2,
       },
     ]);
+  });
+
+  it("parses compound multi-intent commands like 'add X and swap Y with Z'", async () => {
+    const { parseTranscript } = await import("@/lib/nlu");
+    const res = await parseTranscript(
+      "Add another morning breakfast place and swap Amruteshwar Siddheshwar temple complex with some other place",
+      "test_compound_sess",
+    );
+    expect(res.actions.length).toBe(2);
+    expect(res.actions[0]).toMatchObject({
+      type: "add_stop",
+      slot: "morning",
+    });
+    expect(res.actions[1]).toMatchObject({
+      type: "swap_stops",
+      stopA: "Amruteshwar Siddheshwar temple complex",
+      stopB: "some other place",
+    });
   });
 
   it("swaps stops across days and recalculates slots accurately", async () => {

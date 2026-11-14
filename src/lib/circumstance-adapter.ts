@@ -195,3 +195,67 @@ export function suggestAlternativesForStop(
     .slice(0, limit)
     .map((x) => x.p);
 }
+
+/**
+ * Reschedule and cap a single day's duration without destroying the rest of the multi-day plan.
+ * Drops lowest priority non-meal unlocked stops until day.totalHours <= maxHours.
+ */
+export function rescheduleDayPlan(
+  plan: TripPlan,
+  dayIndex = 0,
+  maxHours = 6,
+  opts?: { startHour?: number; endHour?: number },
+): { plan: TripPlan; droppedStops: string[] } {
+  const next: TripPlan = structuredClone(plan);
+  const day = next.days[dayIndex];
+  if (!day) return { plan: next, droppedStops: [] };
+
+  if (opts?.startHour !== undefined) {
+    next.startHour = opts.startHour;
+  }
+  if (opts?.endHour !== undefined) {
+    next.endHour = opts.endHour;
+  }
+  next.timeMode = "capped";
+
+  let currentPlan = recomputePlanMetrics(next, { reslot: true, hoursPerDayCap: maxHours });
+  let currentDay = currentPlan.days[dayIndex];
+  const droppedStops: string[] = [];
+
+  // Drop excess non-meal, unlocked stops if current day exceeds maxHours
+  while (currentDay && currentDay.stops.length > 2 && currentDay.totalHours > maxHours) {
+    let dropIdx = -1;
+    for (let i = currentDay.stops.length - 1; i >= 0; i--) {
+      const s = currentDay.stops[i];
+      if (s.locked) continue;
+      if (s.timeOfDay === "breakfast" || s.timeOfDay === "lunch" || s.timeOfDay === "dinner") continue;
+      dropIdx = i;
+      break;
+    }
+    if (dropIdx < 0) {
+      for (let i = currentDay.stops.length - 1; i >= 0; i--) {
+        const s = currentDay.stops[i];
+        if (s.locked || s.timeOfDay === "breakfast") continue;
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+
+    const droppedName = currentDay.stops[dropIdx].name;
+    droppedStops.push(droppedName);
+    currentDay.stops.splice(dropIdx, 1);
+
+    currentPlan = recomputePlanMetrics(currentPlan, { reslot: true, hoursPerDayCap: maxHours });
+    currentDay = currentPlan.days[dayIndex];
+  }
+
+  currentPlan.feasibility = {
+    ok: true,
+    message: droppedStops.length
+      ? `⏰ Day ${dayIndex + 1} rescheduled to ~${currentDay.totalHours}h max (${droppedStops.length} excess stop${droppedStops.length > 1 ? "s" : ""} trimmed).`
+      : `⏰ Day ${dayIndex + 1} rescheduled to ~${currentDay.totalHours}h max.`,
+  };
+
+  return { plan: currentPlan, droppedStops };
+}

@@ -1,19 +1,66 @@
 "use client";
 
 import { AnimatePresence, motion } from "framer-motion";
-import { Heart, Navigation, Scale } from "lucide-react";
+import { Heart, Navigation, Scale, Zap } from "lucide-react";
 import Image from "next/image";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { openNowFromHours } from "@/lib/pipeline";
-import type { Experience, Filters } from "@/lib/types";
+import type { Category, Experience, Filters } from "@/lib/types";
 import { haversineKm } from "@/lib/net";
 import { translate, type DictKey } from "@/lib/i18n";
 import { useRoam } from "@/lib/store";
 import { CATEGORY_LABEL, CATEGORY_EMOJI } from "@/lib/catalog";
 import { deriveStopPriceInfo } from "@/lib/price-engine";
-import { HeatStrip, Sparkline, cn, SPRING } from "./ui";
+import { resolvePlaceImage, getPlaceFallbackImage, getSafeCategoryFallback } from "@/lib/place-images";
+import { Button, HeatStrip, Sparkline, cn, SPRING } from "./ui";
 
 export { CATEGORY_EMOJI };
+
+export function placeMatchesCategory(p: Experience, cat: Category): boolean {
+  // 1. Direct primary category match
+  if (p.category === cat) return true;
+
+  // 2. Direct explicit tag match
+  if (p.tags?.includes(cat)) return true;
+
+  // 3. Special case for hidden gems
+  if (cat === "hidden_gem") {
+    return p.community?.hiddenGem === true;
+  }
+
+  // 4. Strict name-based activity matching (only if name specifically denotes the activity)
+  const name = p.name.toLowerCase();
+
+  if (cat === "adventure") {
+    return /\b(trek|trekking|hike|hiking|trail|bouldering|rock\s*climbing|paragliding|parasailing|scuba|rafting|kayaking|zipline|adventure\s*park|water\s*park|jungle\s*safari|rope\s*course|camping|caving)\b/i.test(name);
+  }
+
+  if (cat === "food") {
+    return /\b(cafe|coffee|chai|tea|restaurant|eatery|dhaba|bistro|bakery|mithai|sweets|farsan|misal|canteen|food\s*court|dosa|thali|dining)\b/i.test(name);
+  }
+
+  if (cat === "culture") {
+    return /\b(fort|killa|palace|mahal|museum|temple|mandir|mosque|masjid|dargah|church|basilica|cathedral|cave|caves|monument|ruins|heritage|ashram|wada|stupa|gurudwara)\b/i.test(name);
+  }
+
+  if (cat === "nature") {
+    return /\b(park|garden|lake|talav|river|ghat|waterfall|falls|beach|sanctuary|forest|viewpoint|lookout|peak|hills?)\b/i.test(name);
+  }
+
+  if (cat === "market") {
+    return /\b(market|bazaar|bazar|mandai|mall|shopping|emporium|chowk|peth|souq)\b/i.test(name);
+  }
+
+  if (cat === "nightlife") {
+    return /\b(nightlife|bar|pub|brewery|club|lounge|disco|cocktail)\b/i.test(name);
+  }
+
+  if (cat === "workshop") {
+    return /\b(workshop|studio|pottery|artisan|craft|weaving|class)\b/i.test(name);
+  }
+
+  return false;
+}
 
 // ─── Pure filter/sort (reused by compare + pulse click-through) ──────────────
 export function applyFilters(
@@ -24,9 +71,13 @@ export function applyFilters(
 ): Experience[] {
   const q = f.q.trim().toLowerCase();
   let out = places.filter((p) => {
-    if (q && !`${p.name} ${p.description ?? ""} ${p.tags.join(" ")} ${p.address}`.toLowerCase().includes(q)) return false;
-    if (f.categories.length && !f.categories.includes(p.category)) return false;
-    if (f.budget !== null) {
+    if (q) {
+      const corpus = `${p.name} ${p.description ?? ""} ${p.tags.join(" ")} ${p.address ?? ""} ${p.category} ${CATEGORY_LABEL[p.category] ?? ""}`.toLowerCase();
+      const tokens = q.split(/\s+/).filter(Boolean);
+      if (!tokens.every((t) => corpus.includes(t))) return false;
+    }
+    if (f.categories.length && !f.categories.some((c) => placeMatchesCategory(p, c))) return false;
+    if (f.budget !== null && f.budget > 0) {
       const effPrice = p.priceHint?.min ?? (p.priceIsEstimate ? undefined : p.pricePerPerson);
       if (effPrice !== undefined && effPrice > f.budget) return false;
     }
@@ -37,7 +88,7 @@ export function applyFilters(
       const bt = (p.bestTime ?? "").toLowerCase();
       if (!bt.includes(f.timeOfDay === "night" ? "night" : f.timeOfDay)) return false;
     }
-    if (f.hiddenGem && !p.community.hiddenGem) return false;
+    if (f.hiddenGem && !p.community.hiddenGem && p.category !== "hidden_gem") return false;
     if (f.savedOnly && !saved.includes(p.id)) return false;
     if (f.hideBooking && p.bookingRequired) return false;
     if (f.wheelchair && p.wheelchairAccessible !== true) return false;
@@ -69,7 +120,7 @@ export function applyFilters(
   return [...out].sort(sorters[f.sort]);
 }
 
-// ─── Live open dot — shared global minute ticker ───────────────────────────
+// ─── Live open dot — recompute every minute ─────────────────────────────────
 let globalTick = 0;
 const tickSubscribers = new Set<() => void>();
 
@@ -147,10 +198,44 @@ export function PlaceCard({
   const t = (k: DictKey) => translate(lang, k);
   const spark = quoteSparkline(exp);
   const crowd = crowdBars(exp);
+  const [imgSrc, setImgSrc] = useState(() => resolvePlaceImage(exp.imageUrl, exp));
+
+  useEffect(() => {
+    let active = true;
+    const initial = resolvePlaceImage(exp.imageUrl, exp);
+    setImgSrc(initial);
+
+    if (!initial.includes("wikimedia.org") && exp.name) {
+      const q = new URLSearchParams({
+        name: exp.name,
+        ...(exp.lat !== undefined ? { lat: String(exp.lat) } : {}),
+        ...(exp.lon !== undefined ? { lon: String(exp.lon) } : {}),
+      });
+      fetch(`/api/places/image?${q.toString()}`)
+        .then((res) => res.json())
+        .then((data: { url?: string }) => {
+          if (active && data.url) {
+            setImgSrc(data.url);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [exp.id, exp.imageUrl, exp.name, exp.category, exp.lat, exp.lon]);
 
   return (
-    <article
-      className="clay-raised clay-lift group relative flex cursor-pointer flex-col overflow-hidden transition-all duration-200"
+    <motion.article
+      layout
+      layoutId={`place-${exp.id}`}
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, scale: 0.96 }}
+      transition={{ ...SPRING, delay: Math.min(index * 0.06, 0.5) }}
+      whileHover={window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? undefined : { rotate: 0.4, y: -2 }}
+      className="clay-raised clay-lift group relative flex cursor-pointer flex-col overflow-hidden"
       onClick={() => onOpen(exp)}
       role="button"
       tabIndex={0}
@@ -159,28 +244,26 @@ export function PlaceCard({
       }}
       aria-label={`${exp.name} — ${CATEGORY_LABEL[exp.category]}`}
     >
-      {/* hero image or clay placeholder */}
+      {/* hero image */}
       <div className="relative h-40 sm:h-36 w-full overflow-hidden bg-surface">
-        {exp.imageUrl ? (
-          <Image
-            src={exp.imageUrl}
-            alt={exp.name}
-            fill
-            sizes="(max-width: 768px) 100vw, 320px"
-            className="object-cover transition-transform duration-500 group-hover:scale-[1.04]"
-            onError={(e) => {
-              (e.target as HTMLImageElement).style.display = "none";
-            }}
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center text-5xl opacity-60 transition-transform duration-500 group-hover:scale-110">
-            {CATEGORY_EMOJI[exp.category]}
-          </div>
-        )}
+        <Image
+          src={imgSrc}
+          alt={exp.name}
+          fill
+          sizes="(max-width: 768px) 100vw, 320px"
+          className="object-cover transition-transform duration-500 group-hover:scale-[1.04]"
+          referrerPolicy="no-referrer"
+          onError={() => {
+            const fallback = getPlaceFallbackImage(exp);
+            if (imgSrc !== fallback && fallback !== imgSrc) {
+              setImgSrc(fallback);
+            } else {
+              setImgSrc(getSafeCategoryFallback(exp.category, exp.id));
+            }
+          }}
+        />
         <div className="absolute left-2.5 top-2.5 flex flex-wrap gap-1.5 max-w-[85%]">
-          {exp.isLocalHost && (
-            <Badge tone="gem">🌟 Verified Host</Badge>
-          )}
+          {exp.isLocalHost && <Badge tone="hot">🌟 Local Host</Badge>}
           {exp.community.mentions >= 150 && <Badge tone="hot">🔥 {exp.community.mentions}+</Badge>}
           {exp.community.mentions > 0 && exp.community.mentions < 20 && !exp.isLocalHost && <Badge tone="fresh">✨ fresh</Badge>}
           {exp.community.hiddenGem && <Badge tone="gem">🌿 hidden gem</Badge>}
@@ -276,7 +359,7 @@ export function PlaceCard({
           </a>
         </div>
       </div>
-    </article>
+    </motion.article>
   );
 }
 
@@ -371,11 +454,17 @@ export function PlaceGrid({
   userLoc,
   onOpen,
   emptyMessage,
+  className,
+  onScrape,
+  cityName,
 }: {
   places: Experience[];
   userLoc?: { lat: number; lon: number } | null;
   onOpen: (exp: Experience) => void;
   emptyMessage?: string;
+  className?: string;
+  onScrape?: () => void;
+  cityName?: string;
 }) {
   const [visible, setVisible] = useState(GRID_PAGE);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -408,24 +497,40 @@ export function PlaceGrid({
     return (
       <div className="clay-raised mx-auto my-10 max-w-md p-8 text-center">
         <div className="text-4xl">🧭</div>
-        <p className="mt-3 font-semibold">{emptyMessage ?? "No places match these filters"}</p>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Widen the net — clear a filter, raise the budget, or switch neighborhoods.
+        <p className="mt-3 font-semibold">{emptyMessage ?? `No places found for ${cityName || "this city"} yet`}</p>
+        <p className="mt-1.5 text-xs text-muted-foreground">
+          {onScrape
+            ? `Run our live keyless AI scraper to discover OpenStreetMap spots, food gems, and culture anchors in real time.`
+            : "Widen the net — clear a filter, raise the budget, or switch neighborhoods."}
         </p>
+        {onScrape && (
+          <Button variant="primary" className="mt-4 gap-1.5 mx-auto shadow-md" onClick={onScrape}>
+            <Zap size={14} className="text-amber-400" />
+            <span>⚡ Run Live Scrape for {cityName || "City"}</span>
+          </Button>
+        )}
       </div>
     );
   }
   return (
-    <div className="grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 max-w-lg sm:max-w-none mx-auto sm:mx-0">
-      {places.slice(0, visible).map((p, i) => (
-        <PlaceCard
-          key={p.id}
-          exp={p}
-          index={i}
-          onOpen={onOpen}
-          distanceKm={userLoc && p.lat !== undefined && p.lon !== undefined ? haversineKm(userLoc.lat, userLoc.lon, p.lat, p.lon) : undefined}
-        />
-      ))}
+    <motion.div
+      layout
+      className={cn(
+        "w-full grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 2xl:grid-cols-4",
+        className
+      )}
+    >
+      <AnimatePresence mode="popLayout">
+        {places.slice(0, visible).map((p, i) => (
+          <PlaceCard
+            key={p.id}
+            exp={p}
+            index={i}
+            onOpen={onOpen}
+            distanceKm={userLoc && p.lat !== undefined && p.lon !== undefined ? haversineKm(userLoc.lat, userLoc.lon, p.lat, p.lon) : undefined}
+          />
+        ))}
+      </AnimatePresence>
       {visible < places.length && (
         <div
           ref={sentinelRef}
@@ -436,13 +541,20 @@ export function PlaceGrid({
           Loading more places — {visible} of {places.length} shown
         </div>
       )}
-    </div>
+    </motion.div>
   );
 }
 
-export function CardSkeletons() {
+export function CardSkeletons({ className }: { className?: string }) {
   return (
-    <div className="grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 max-w-lg sm:max-w-none mx-auto sm:mx-0" aria-busy="true" aria-live="polite">
+    <div
+      className={cn(
+        "w-full grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 2xl:grid-cols-4",
+        className
+      )}
+      aria-busy="true"
+      aria-live="polite"
+    >
       {Array.from({ length: 8 }, (_, i) => (
         <div key={i} className="clay-raised overflow-hidden">
           <div className="skeleton-shimmer h-36 w-full" />

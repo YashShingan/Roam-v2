@@ -10,6 +10,29 @@ const POLL_MS = 10000;
 const TIMEOUT_MS = 12 * 60 * 1000; // uncapped sweep — give it room
 
 const token = process.env.COLLECT_TOKEN;
+
+// Wait up to 60s for the Next.js server to start accepting connections
+console.log(`Waiting for ${BASE} to respond...`);
+let ready = false;
+const waitStart = Date.now();
+while (Date.now() - waitStart < 60000) {
+  try {
+    const res = await fetch(`${BASE}/api/health/sources`, { signal: AbortSignal.timeout(3000) });
+    if (res.ok || res.status < 500) {
+      ready = true;
+      break;
+    }
+  } catch {
+    // Server booting or port not open yet
+  }
+  await new Promise((r) => setTimeout(r, 2000));
+}
+if (!ready) {
+  console.warn(`Warning: server at ${BASE} did not respond within 60s, proceeding anyway...`);
+} else {
+  console.log(`Server at ${BASE} is ready.`);
+}
+
 let failed = 0;
 for (const city of CITIES) {
   const t0 = Date.now();

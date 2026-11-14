@@ -13,6 +13,7 @@
 
 import { createClient } from "@libsql/client";
 import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
@@ -36,6 +37,10 @@ if (!url) {
 }
 
 const fromPath = path.resolve(arg("--from", path.join("data", "roam.db")));
+if (!fs.existsSync(fromPath)) {
+  console.log(`No local database found at ${fromPath} — skipping seed.`);
+  process.exit(0);
+}
 let local;
 try {
   local = new DatabaseSync(fromPath);

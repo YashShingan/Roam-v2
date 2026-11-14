@@ -8,7 +8,7 @@ import type { Action } from "@/lib/types";
 import { translate, type DictKey } from "@/lib/i18n";
 import { useRoam } from "@/lib/store";
 import { playDoneChime, playWakeChime } from "@/lib/audio-cue";
-import { cleanVoiceTranscript, extractWakeCommand, interruptAllSpeech, matchesWakeWord } from "@/lib/voice-utils";
+import { cleanVoiceTranscript, extractWakeCommand, interruptAllSpeech, matchesWakeWord, pickBestVoice } from "@/lib/voice-utils";
 import { Button, Chip, cn, SPRING } from "./ui";
 
 interface Msg {
@@ -133,13 +133,18 @@ export function VoicePanel({
   const stopSpeaking = useCallback((): void => {
     isSpeakingRef.current = false;
     if (audioPlayerRef.current) {
-      audioPlayerRef.current.pause();
-      audioPlayerRef.current.currentTime = 0;
+      try {
+        audioPlayerRef.current.pause();
+        audioPlayerRef.current.currentTime = 0;
+      } catch {}
       audioPlayerRef.current = null;
     }
     if ("speechSynthesis" in window) {
-      speechSynthesis.cancel();
+      try {
+        speechSynthesis.cancel();
+      } catch {}
     }
+    interruptAllSpeech();
     setCaption(null);
   }, []);
 
@@ -154,6 +159,11 @@ export function VoicePanel({
       }
       const u = new SpeechSynthesisUtterance(text.slice(0, 600));
       u.lang = voiceLocale;
+      const bestV = pickBestVoice(voiceLocale);
+      if (bestV) {
+        u.voice = bestV;
+        u.lang = bestV.lang;
+      }
       u.rate = 1.02;
       u.onboundary = () => setCaption(text);
       u.onstart = () => setCaption(text);
@@ -283,22 +293,36 @@ export function VoicePanel({
           })),
         }));
 
+        const activeCity = currentPlan?.city || useRoam.getState().lastCity || "Pune";
+
         const res = await fetch("/api/assistant", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             transcript,
             sessionId: sessionId(),
+            city: activeCity,
             nlu: "rules",
             currentItinerary,
           }),
         });
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || `Server error ${res.status}`);
+        }
+
         const data = (await res.json()) as { actions: Action[]; reply: string; nlu: string };
         setThinking(false);
         thinkingRef.current = false;
-        setMessages((m) => [...m, { role: "roam", text: data.reply }]);
-        void speak(data.reply);
-        runActionsRef.current?.(data.actions ?? [], data.reply, data.nlu);
+        const replyText = data.reply || "Done — updated your plan.";
+        setMessages((m) => [...m, { role: "roam", text: replyText }]);
+        void speak(replyText);
+        try {
+          runActionsRef.current?.(data.actions ?? [], replyText, data.nlu);
+        } catch (actionErr) {
+          console.error("Action execution error:", actionErr);
+        }
       } catch {
         setThinking(false);
         thinkingRef.current = false;
@@ -561,6 +585,11 @@ export function VoicePanel({
         listeningRef.current = false;
         void submit(cleaned || activeText);
       } else if (finalText) {
+        try {
+          rec.stop();
+        } catch {}
+        setListening(false);
+        listeningRef.current = false;
         void submit(cleaned || finalText);
       }
     };
@@ -617,6 +646,8 @@ export function VoicePanel({
         for (let i = e.resultIndex; i < e.results.length; i++) {
           const text = e.results[i][0].transcript;
           const { hasWake, command } = extractWakeCommand(text);
+
+          // 1. Wake word detected: interrupt and handle command
           if (hasWake) {
             const wasSpeaking = isSpeakingRef.current;
             stopSpeaking();
@@ -626,15 +657,36 @@ export function VoicePanel({
             onOpenRef.current?.();
 
             if (command.trim().length > 2) {
-              // User provided command in one breath: execute immediately without discarding
               toast.success(`👋 Wake word detected${wasSpeaking ? " (interrupted)" : ""}: "${command}"`);
               void submitRef.current?.(command);
             } else {
-              // User spoke only the wake word: open and listen for command
               toast.success(`👋 Wake word detected${wasSpeaking ? " (interrupted)" : ""}! Listening…`);
               startListeningRef.current?.();
             }
             return;
+          }
+
+          // 2. Full-duplex Barge-In: If assistant is currently speaking and user speaks
+          if (isSpeakingRef.current) {
+            const trimmed = text.trim();
+            const isStopPhrase = /\b(stop|wait|cancel|pause|hold on|shut up|be quiet|quiet|enough|no wait|hush|done)\b/i.test(trimmed);
+            if (isStopPhrase) {
+              stopSpeaking();
+              interruptAllSpeech();
+              toast.message("Playback paused.");
+              return;
+            }
+            // User speaks a new command over the speech playback
+            if (trimmed.length > 5 && !/^(the|a|an|it|is|was|and)\b/i.test(trimmed)) {
+              stopSpeaking();
+              interruptAllSpeech();
+              playWakeChime();
+              stopWakeSpotter();
+              onOpenRef.current?.();
+              toast.success(`✋ Interrupted: "${trimmed}"`);
+              void submitRef.current?.(trimmed);
+              return;
+            }
           }
         }
       };
@@ -959,7 +1011,13 @@ export function VoicePanel({
             </motion.button>
             <input
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onFocus={() => {
+                if (isSpeakingRef.current) stopSpeaking();
+              }}
+              onChange={(e) => {
+                if (isSpeakingRef.current) stopSpeaking();
+                setInput(e.target.value);
+              }}
               placeholder={t("voice.ask")}
               aria-label="Text chat with Roam"
               className="clay-raised-sm h-10 min-w-0 flex-1 bg-card px-3.5 text-[13px] outline-none"
@@ -985,17 +1043,17 @@ export function VoicePanel({
                   localStorage.setItem("roam_hands_free", String(next));
                 }
                 if (next) {
-                  toast.success("Hands-Free active! Say 'Hey Vibe' or 'Hey Roamy' anytime.");
+                  toast.success("Hands-Free active! Say 'Hey Roamy' anytime.");
                   startWakeSpotter();
                 } else {
                   stopWakeSpotter();
                   toast.message("Hands-Free disabled.");
                 }
               }}
-              title="Hands-free wake word listening for 'Hey Vibe' or 'Hey Roamy'"
+              title="Hands-free wake word listening for 'Hey Roamy'"
             >
               <span className={cn("inline-block h-1.5 w-1.5 rounded-full mr-1", handsFreeOn ? "bg-emerald-400 animate-pulse" : "bg-muted-foreground")} />
-              Hey Vibe
+              Hey Roamy
             </Chip>
             <Chip
               active={sttMode === "whisper"}

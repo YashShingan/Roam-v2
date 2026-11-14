@@ -6,7 +6,7 @@ const nextConfig: NextConfig = {
     remotePatterns: [{ protocol: "https", hostname: "**" }],
   },
   async rewrites() {
-    if (process.env.NODE_ENV === "development") {
+    if (process.env.BACKEND_LOCAL === "1") {
       return [
         {
           source: "/api/:path*",

@@ -28,6 +28,7 @@ import Image from "next/image";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { Experience } from "@/lib/types";
+import { getPlaceFallbackImage, getSafeCategoryFallback } from "@/lib/place-images";
 import { translate, type DictKey } from "@/lib/i18n";
 import { useRoam } from "@/lib/store";
 import { download, icsForPlace } from "@/lib/exports";
@@ -58,6 +59,13 @@ export function DetailDialog({
   const t = (k: DictKey) => translate(lang, k);
   const [showSources, setShowSources] = useState(false);
   const [extra, setExtra] = useState<WikiEnrich | null>(null);
+  const [imgSrc, setImgSrc] = useState(exp?.imageUrl || "");
+
+  useEffect(() => {
+    if (exp?.imageUrl) {
+      setImgSrc(exp.imageUrl);
+    }
+  }, [exp?.imageUrl, exp?.id]);
 
   // Booking drawer state
   const [showBookingDrawer, setShowBookingDrawer] = useState(false);
@@ -228,8 +236,23 @@ export function DetailDialog({
       <div className="thin-scroll overflow-y-auto max-h-[95dvh] sm:max-h-[88dvh]">
         {/* hero */}
         <div className="relative h-52 w-full bg-surface sm:h-64">
-          {exp.imageUrl ? (
-            <Image src={exp.imageUrl} alt={exp.name} fill sizes="(max-width:768px) 100vw, 700px" className="object-cover" />
+          {imgSrc || exp.imageUrl ? (
+            <Image
+              src={(imgSrc || exp.imageUrl)!}
+              alt={exp.name}
+              fill
+              sizes="(max-width:768px) 100vw, 700px"
+              className="object-cover"
+              referrerPolicy="no-referrer"
+              onError={() => {
+                const fallback = getPlaceFallbackImage(exp);
+                if (imgSrc !== fallback) {
+                  setImgSrc(fallback);
+                } else {
+                  setImgSrc(getSafeCategoryFallback(exp.category, exp.id));
+                }
+              }}
+            />
           ) : (
             <div className="flex h-full w-full items-center justify-center text-7xl opacity-50">{CATEGORY_EMOJI[exp.category]}</div>
           )}
@@ -386,7 +409,7 @@ export function DetailDialog({
                         <input
                           type="number"
                           min="1"
-                          max={exp.maxGroupSize || 20}
+                          max={(exp as any).maxGroupSize || 20}
                           value={bookingGuests}
                           onChange={(e) => setBookingGuests(Math.max(1, Number(e.target.value)))}
                           className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-primary"
@@ -500,7 +523,7 @@ export function DetailDialog({
                 {exp.community.quotes.map((q, i) => (
                   <div key={i} className="clay-raised-sm p-3 text-xs leading-relaxed">
                     <p className="italic">“{q.text}”</p>
-                    <p className="mt-1 text-[11px] font-bold text-muted-foreground">— {q.author}</p>
+                    <p className="mt-1 text-[11px] font-bold text-muted-foreground">— {(q as any).author || "Local traveler"}</p>
                   </div>
                 ))}
               </div>
@@ -533,7 +556,7 @@ export function DetailDialog({
                 {exp.sources.map((s, i) => (
                   <div key={i} className="flex items-center justify-between text-[11px]">
                     <span>
-                      <strong className="text-foreground">{s.source}</strong> · {s.attribution}
+                      <strong className="text-foreground">{s.source}</strong> · {(s as any).attribution || (s as any).license || "Open data"}
                     </span>
                     {s.url && (
                       <a

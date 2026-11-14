@@ -77,22 +77,81 @@ function extractVibe(t: string): Vibe | undefined {
   return undefined;
 }
 
+const NON_CITY_WORDS = new Set([
+  "like", "about", "around", "just", "only", "some", "any", "my", "our", "me", "us", "him", "her", "them",
+  "this", "that", "these", "those", "here", "there", "now", "then", "soon", "later", "first", "second",
+  "free", "fun", "good", "great", "more", "less", "much", "many", "all", "each", "every",
+  "breakfast", "lunch", "dinner", "brunch", "snacks", "tea", "chai", "coffee", "food", "drinks",
+  "morning", "afternoon", "evening", "night", "noon", "midday", "sunset", "sunrise",
+  "day", "days", "hour", "hours", "hrs", "hr", "min", "mins", "minute", "minutes", "max", "maximum",
+  "time", "trip", "plan", "itinerary", "places", "place", "spots", "spot", "things", "thing",
+  "walk", "drive", "ride", "trek", "hike", "roam", "travel", "visit", "see", "explore",
+  "today", "tomorrow", "tonight", "weekend", "work", "school", "home", "hotel", "stay",
+  "sure", "ok", "okay", "yes", "yeah", "no", "nah", "nope", "please", "thanks", "thank",
+  "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"
+]);
+
+export interface TimeWindow {
+  startHour?: number;
+  endHour?: number;
+  totalHours?: number;
+}
+
+export function extractTimeWindow(t: string): TimeWindow {
+  const parseH = (str: string, isMorning?: boolean, isEvening?: boolean): number | undefined => {
+    const m = str.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+    if (!m) return undefined;
+    let h = parseInt(m[1], 10);
+    const min = m[2] ? parseInt(m[2], 10) / 60 : 0;
+    const mer = m[3]?.toLowerCase();
+    if (mer === "pm" && h < 12) h += 12;
+    if (mer === "am" && h === 12) h = 0;
+    if (!mer) {
+      if (isEvening && h < 12) h += 12;
+      else if (!isMorning && h >= 1 && h <= 6) h += 12;
+    }
+    return Math.min(Math.max(h + min, 0), 24);
+  };
+
+  let startHour: number | undefined;
+  let endHour: number | undefined;
+
+  const rangeM = t.match(/(?:from|starting\s+(?:from|at)?)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:in the morning|am)?.*?\b(?:to|till|until)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:in the afternoon|in the evening|pm)?/i);
+  if (rangeM) {
+    startHour = parseH(rangeM[1], /morning/i.test(t));
+    endHour = parseH(rangeM[2], false, /afternoon|evening|night/i.test(t));
+  } else {
+    const startM = t.match(/(?:starting|starting\s+from|starting\s+at|from)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:in the morning)?/i);
+    if (startM) startHour = parseH(startM[1], /morning/i.test(t));
+    const endM = t.match(/(?:till|until|up to|to)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:in the afternoon|in the evening)?/i);
+    if (endM) endHour = parseH(endM[1], false, /afternoon|evening/i.test(t));
+  }
+
+  let totalHours: number | undefined;
+  if (startHour !== undefined && endHour !== undefined) {
+    totalHours = Math.max(1, Math.min(15, Number((endHour - startHour).toFixed(1))));
+  }
+  return { startHour, endHour, totalHours };
+}
+
 /** Find a city mentioned in the transcript: known list first, then "in X" pattern, then geocoders. */
 export async function extractCity(t: string): Promise<string | undefined> {
   for (const c of POPULAR_CITIES) {
     if (new RegExp(`\\b${c.city.replace(/\s/g, "\\s")}\\b`, "i").test(t)) return c.city;
   }
   const m =
-    t.match(/\b(?:in|to|at|for|near|around)\s+((?:[A-Z][a-z'’]+(?:\s+[A-Z][a-z'’]+)?)|(?:[a-z][a-z'’]+(?:\s+[a-z][a-z'’]+)?))\b/) ??
+    t.match(/\b(?:in|to|at|near|around)\s+((?:[A-Z][a-z'’]+(?:\s+[A-Z][a-z'’]+)?)|(?:[a-z][a-z'’]+(?:\s+[a-z][a-z'’]+)?))\b/) ??
     t.match(/^(?:plan|show|find|go)\s+(?:me\s+)?(?:a\s+)?(?:trip|places|things)?.*?\b([A-Z][a-z'’]+(?:\s+[A-Z][a-z'’]+)?)\b/);
   const candidate = m?.[1];
   if (!candidate) return undefined;
   const cleaned = candidate
     .replace(/\b(a|an|the|trip|day|plan|places?|food|tour|today|tomorrow|morning|evening|india)\b/gi, "")
-    .trim();
-  if (cleaned.length < 3 || /day|trip|places?|food|things|hours?/i.test(cleaned)) return undefined;
+    .trim()
+    .toLowerCase();
+  if (cleaned.length < 3 || NON_CITY_WORDS.has(cleaned) || /day|trip|places?|food|things|hours?/i.test(cleaned)) return undefined;
   const geo = await geocodeCity(cleaned);
-  return geo?.city ?? undefined;
+  if (!geo?.city || NON_CITY_WORDS.has(geo.city.toLowerCase())) return undefined;
+  return geo.city;
 }
 
 function ordinalIndex(t: string): number | undefined {
@@ -129,15 +188,23 @@ export async function parseTranscript(transcript: string, sessionId: string): Pr
   const days = extractDays(low);
   const hours = extractHours(low);
 
+  const timeWin = extractTimeWindow(t);
+  const hasStrictTime = timeWin.startHour !== undefined || timeWin.endHour !== undefined || /max|limit|only/i.test(low);
+
   // 2. plan intent
   if (/\b(plan|create|make|build|suggest|show me|give me|i want)\b.*\b(trip|plan|itinerary|day|days)\b/i.test(low) || (/\bplan\b/i.test(low) && /\bfor\b|\bin\b/i.test(low))) {
     const base = mem.lastPlan ?? { hoursPerDay: 8, days: 1 };
+    const effectiveHours = timeWin.totalHours ?? hours ?? base.hoursPerDay;
     const planIntent = {
-      hoursPerDay: hours ?? base.hoursPerDay,
+      hoursPerDay: effectiveHours,
       days: days ?? (continueLast ? base.days : 1),
       interests: cats.length ? cats : base.interests,
       budget: budget ?? base.budget,
       vibe: extractVibe(low) ?? base.vibe,
+      startHour: timeWin.startHour,
+      endHour: timeWin.endHour,
+      timeMode: hasStrictTime ? ("capped" as const) : undefined,
+      includeDinner: timeWin.endHour && timeWin.endHour <= 16 ? false : undefined,
     };
     mem.lastPlan = planIntent;
     actions.push({
@@ -147,11 +214,15 @@ export async function parseTranscript(transcript: string, sessionId: string): Pr
       interests: planIntent.interests,
       budget: planIntent.budget,
       vibe: planIntent.vibe,
+      startHour: planIntent.startHour,
+      endHour: planIntent.endHour,
+      timeMode: planIntent.timeMode,
+      includeDinner: planIntent.includeDinner,
     });
     replyParts.push(
       `Planning ${planIntent.days} day${planIntent.days > 1 ? "s" : ""} (${planIntent.hoursPerDay} h/day)${planIntent.interests?.length ? ` focused on ${planIntent.interests.join(", ").replaceAll("_", " ")}` : ""}${planIntent.budget ? ` under ₹${planIntent.budget}` : ""} in ${mem.city ?? "your city"}.`,
     );
-  } else if (!/\b(?:move|shift|relocate|add|include|remove|drop|delete|take out|swap|reorder)\b/i.test(low) && (cats.length || budget !== undefined || timeOfDay)) {
+  } else if (!/\b(?:move|shift|relocate|add|include|remove|drop|delete|take out|swap|replace|reorder)\b/i.test(low) && (cats.length || budget !== undefined || timeOfDay)) {
     const filters: { categories?: Category[]; budget?: number; timeOfDay?: string; openNow?: boolean; hiddenGem?: boolean } = {};
     if (cats.length) {
       filters.categories = cats;
@@ -167,62 +238,120 @@ export async function parseTranscript(transcript: string, sessionId: string): Pr
     }
   }
 
-  // 3. stops
-  const moveM = t.match(/\b(?:move|shift|relocate|transfer)\s+(?:the\s+)?(.+?)\s+to\s+day\s*(\d+)(?:\s+(?:in\s+the\s+)?(morning|afternoon|evening))?/i);
-  if (moveM) {
-    const rawName = moveM[1].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
-    const toDay = parseInt(moveM[2], 10);
-    const slot = moveM[3]?.toLowerCase() as "morning" | "afternoon" | "evening" | undefined;
-    if (rawName && !isNaN(toDay)) {
+  // 3. stops (handles single and compound multi-intent commands like 'add X and swap Y with Z')
+  const clauses = t
+    .split(/\s+(?:and\s+also|and\s+then|and)\s+|\s*,\s*and\s+|\s*;\s*/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  for (const clause of clauses) {
+    const lowClause = clause.toLowerCase();
+
+    // Reschedule / cap a specific day
+    const reschedM = clause.match(
+      /\b(?:reschedule|shorten|adjust|cap|limit|fit|roam for|only roam|travel for)\b.*?\b(?:day\s*(\d+)|only the day\s*(\d+)|day\s*(one|two|three|four|five))\b.*?\b(?:for|to|only|max|maximum)?\s*(\d+(?:\.\d+)?)\s*(?:hours|hrs|hr)\b/i
+    ) ?? clause.match(
+      /\b(?:day\s*(\d+)|day\s*(one|two|three|four|five))\b.*?\b(?:only\s+roam|roam\s+for|limit|cap|max|maximum)\s*(?:for\s+like|for\s+about|for)?\s*(\d+(?:\.\d+)?)\s*(?:hours|hrs|hr)\b/i
+    ) ?? clause.match(
+      /\b(?:reschedule|reschedule\s+only)\s+(?:the\s+)?day\s*(\d+)\b/i
+    );
+
+    if (reschedM) {
+      const dayWordMap: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
+      const rawDay = reschedM[1] || reschedM[2] || (reschedM[3] ? dayWordMap[reschedM[3].toLowerCase()] : undefined);
+      const targetDay = rawDay ? Number(rawDay) : 1;
+      const hoursMatch = clause.match(/(\d+(?:\.\d+)?)\s*(?:hours|hrs|hr)/i);
+      const maxHours = hoursMatch ? Number(hoursMatch[1]) : (hours ?? 6);
+      const timeW = extractTimeWindow(clause);
+
       actions.push({
-        type: "move_stop",
-        name: rawName,
-        toDay,
-        slot,
+        type: "reschedule_day",
+        day: targetDay,
+        maxHours,
+        startHour: timeW.startHour,
+        endHour: timeW.endHour,
       });
-      const slotText = slot ? ` in the ${slot}` : "";
-      replyParts.push(`Moving ${rawName} to Day ${toDay}${slotText}.`);
+      replyParts.push(`Rescheduling Day ${targetDay} to fit within ${maxHours} hours max.`);
+      continue;
+    }
+    const moveM = clause.match(
+      /\b(?:move|shift|relocate|transfer)\s+(?:the\s+)?(.+?)\s+to\s+day\s*(\d+)(?:\s+(?:in\s+the\s+)?(morning|afternoon|evening))?/i,
+    );
+    if (moveM) {
+      const rawName = moveM[1].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
+      const toDay = parseInt(moveM[2], 10);
+      const slot = moveM[3]?.toLowerCase() as "morning" | "afternoon" | "evening" | undefined;
+      if (rawName && !isNaN(toDay)) {
+        actions.push({
+          type: "move_stop",
+          name: rawName,
+          toDay,
+          slot,
+        });
+        const slotText = slot ? ` in the ${slot}` : "";
+        replyParts.push(`Moving ${rawName} to Day ${toDay}${slotText}.`);
+        continue;
+      }
+    }
+
+    const swapStopsM = clause.match(
+      /\b(?:swap|replace)\s+(?:the\s+)?(.+?)(?:\s+(?:in|from)\s+day\s*(\d+))?\s+(?:with|for|and)\s+(?:the\s+)?(.+?)(?:\s+(?:in|from)\s+day\s*(\d+))?(?:$|\s*[,.!?])/i,
+    );
+    if (swapStopsM && !swapStopsM[1].match(/^(first|second|third|fourth|fifth|\d+)$/i)) {
+      const rawA = swapStopsM[1].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
+      const dayA = swapStopsM[2] ? parseInt(swapStopsM[2], 10) : undefined;
+      const rawB = swapStopsM[3].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
+      const dayB = swapStopsM[4] ? parseInt(swapStopsM[4], 10) : undefined;
+      if (rawA && rawB) {
+        actions.push({ type: "swap_stops", stopA: rawA, dayA, stopB: rawB, dayB });
+        const dayAstr = dayA ? ` in Day ${dayA}` : "";
+        const dayBstr = dayB ? ` in Day ${dayB}` : "";
+        replyParts.push(`Swapping ${rawA}${dayAstr} with ${rawB}${dayBstr}.`);
+        continue;
+      }
+    }
+
+    const addM = clause.match(
+      /\b(?:add|include|put)\s+(?:a\s+stop\s+(?:at|for)\s+)?(.+?)(?:\s+(?:in|to|on)\s+(?:the\s+|my\s+|our\s+)?(?:plan|trip|route|itinerary|day\s*(\d+)))?(?:\s+(?:in\s+the\s+)?(morning|afternoon|evening))?(?:$|\s*[,.!?])/i,
+    );
+    if (addM && !/filter|category/i.test(lowClause)) {
+      let rawName = addM[1].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
+      rawName = rawName
+        .replace(/\s+(?:to|in|on)\s+(?:the\s+|my\s+|our\s+)?(?:plan|trip|route|itinerary).*$/i, "")
+        .trim();
+      const day = addM[2] ? parseInt(addM[2], 10) : 1;
+      let slot = addM[3]?.toLowerCase() as "morning" | "afternoon" | "evening" | undefined;
+      if (!slot) {
+        if (/morning|breakfast/i.test(rawName)) slot = "morning";
+        else if (/afternoon|lunch/i.test(rawName)) slot = "afternoon";
+        else if (/evening|dinner/i.test(rawName)) slot = "evening";
+      }
+      if (rawName.length > 1) {
+        actions.push({ type: "add_stop", name: rawName, day, slot });
+        const dayStr = ` to Day ${day}`;
+        const slotStr = slot ? ` (${slot})` : "";
+        replyParts.push(`Adding ${rawName}${dayStr}${slotStr}.`);
+        continue;
+      }
+    }
+
+    const rmM = clause.match(
+      /\b(?:remove|drop|skip|delete|take out)\s+(?:the\s+)?(.+?)(?:\s+from\s+(?:the\s+)?(?:plan|trip|day\s*(\d+)))?(?:$|\s*[,.!?])/i,
+    );
+    if (rmM) {
+      const rawName = rmM[1].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
+      const day = rmM[2] ? parseInt(rmM[2], 10) : undefined;
+      actions.push({ type: "remove_stop", name: rawName, day });
+      const dayStr = day ? ` from Day ${day}` : "";
+      replyParts.push(`Removing ${rawName}${dayStr}.`);
+      continue;
     }
   }
 
-  const addM = t.match(/\b(?:add|include)\s+(?:a\s+stop\s+(?:at|for)\s+)?(.+?)(?:\s+to\s+(?:the\s+)?(?:plan|trip|day\s*(\d+)))?(?:\s+(?:in\s+the\s+)?(morning|afternoon|evening))?$/i);
-  if (addM && !moveM && !/filter|category/i.test(low)) {
-    const rawName = addM[1].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
-    const day = addM[2] ? parseInt(addM[2], 10) : undefined;
-    const slot = addM[3]?.toLowerCase() as "morning" | "afternoon" | "evening" | undefined;
-    if (rawName.length > 1) {
-      actions.push({ type: "add_stop", name: rawName, day, slot });
-      const dayStr = day ? ` to Day ${day}` : "";
-      const slotStr = slot ? ` (${slot})` : "";
-      replyParts.push(`Adding ${rawName}${dayStr}${slotStr}.`);
-    }
-  }
-
-  const rmM = t.match(/\b(?:remove|drop|skip|delete|take out)\s+(?:the\s+)?(.+?)(?:\s+from\s+(?:the\s+)?(?:plan|trip|day\s*(\d+)))?$/i);
-  if (rmM && !moveM) {
-    const rawName = rmM[1].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
-    const day = rmM[2] ? parseInt(rmM[2], 10) : undefined;
-    actions.push({ type: "remove_stop", name: rawName, day });
-    const dayStr = day ? ` from Day ${day}` : "";
-    replyParts.push(`Removing ${rawName}${dayStr}.`);
-  }
-
-  const swapStopsM = t.match(/\bswap\s+(?:the\s+)?(.+?)(?:\s+(?:in|from)\s+day\s*(\d+))?\s+(?:with|and)\s+(?:the\s+)?(.+?)(?:\s+(?:in|from)\s+day\s*(\d+))?$/i);
-  if (swapStopsM && !swapStopsM[1].match(/^(first|second|third|fourth|fifth|\d+)$/i)) {
-    const rawA = swapStopsM[1].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
-    const dayA = swapStopsM[2] ? parseInt(swapStopsM[2], 10) : undefined;
-    const rawB = swapStopsM[3].replace(/^(a|an|the)\s+/i, "").replace(/[.!?]+$/, "").trim();
-    const dayB = swapStopsM[4] ? parseInt(swapStopsM[4], 10) : undefined;
-    if (rawA && rawB) {
-      actions.push({ type: "swap_stops", stopA: rawA, dayA, stopB: rawB, dayB });
-      const dayAstr = dayA ? ` in Day ${dayA}` : "";
-      const dayBstr = dayB ? ` in Day ${dayB}` : "";
-      replyParts.push(`Swapping ${rawA}${dayAstr} with ${rawB}${dayBstr}.`);
-    }
-  }
-
-  const swapM = low.match(/\b(?:swap|reorder)\b.*\b(first|second|third|fourth|fifth|(\d+))\b.*\b(?:to|with|after)\b.*\b(first|second|third|fourth|fifth|(\d+))\b/i);
-  if (swapM && !moveM && !swapStopsM) {
+  const swapM = low.match(
+    /\b(?:swap|reorder)\b.*\b(first|second|third|fourth|fifth|(\d+))\b.*\b(?:to|with|after)\b.*\b(first|second|third|fourth|fifth|(\d+))\b/i,
+  );
+  if (swapM && actions.length === 0) {
     const from = (ordinalIndex(`${swapM[1]}`) ?? 1) - 1;
     const to = (ordinalIndex(`${swapM[3]}`) ?? 2) - 1;
     actions.push({ type: "reorder", from, to });

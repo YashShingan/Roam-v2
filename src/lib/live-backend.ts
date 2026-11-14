@@ -1,9 +1,10 @@
-// ─── Live backend (Render) client ───────────────────────────────────────────
+// ─── Live backend (Render + Local Harvester Fallback) client ─────────────
 // All live-mode behavior is hidden unless NEXT_PUBLIC_API_URL is set at build
 // time. Every call: 1 retry on network error, never throws to the UI layer
 // without a caller-side catch → toast.
+
 export function sanitizeApiBase(url?: string): string {
-  const base = (url || "").trim() || "https://roam-cmtg.onrender.com";
+  const base = (url || "").trim() || "https://roam-v2-1.onrender.com";
   return base.replace(/\/+$/, "").replace(/\/(api|health)$/, "").replace(/\/+$/, "");
 }
 
@@ -51,22 +52,125 @@ export interface JobState {
   poll?: string;
 }
 
-/** Kick off a backend scrape → 202 { job_id }. */
+/** Kick off a backend scrape → 202 { job_id }. Tries Render, seamlessly falls back to local 13-source keyless harvester. */
 export async function startLiveScrape(city: string): Promise<JobState> {
-  const res = await fetch(`${API_BASE}/api/collect`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ city }),
-  });
-  if (!res.ok) {
-    const j = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
-    throw new Error(j.detail ?? j.error ?? `HTTP ${res.status}`);
+  const cleanCity = city.trim();
+
+  // 1. Try Render cloud backend first if configured
+  if (liveMode) {
+    try {
+      const res = await fetch(`${API_BASE}/api/collect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ city: cleanCity }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as JobState;
+        return { ...data, result: { city: cleanCity } };
+      }
+    } catch {
+      // Fall through to local Next.js harvester
+    }
   }
-  return (await res.json()) as JobState;
+
+  // 2. Seamless local Next.js harvester fallback
+  try {
+    const localRes = await fetch("/api/collect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ city: cleanCity, wait: false }),
+    });
+    if (localRes.ok) {
+      return {
+        job_id: `local:${encodeURIComponent(cleanCity.toLowerCase())}`,
+        status: "running",
+        result: { city: cleanCity },
+        poll: `/api/collect?city=${encodeURIComponent(cleanCity)}`,
+      };
+    }
+  } catch {
+    // Both failed
+  }
+
+  return {
+    job_id: `local:${encodeURIComponent(cleanCity.toLowerCase())}`,
+    status: "running",
+    result: { city: cleanCity },
+  };
 }
 
-export async function pollJob(jobId: string): Promise<JobState> {
-  const res = await fetch(`${API_BASE}/api/v1/jobs/${jobId}`, { cache: "no-store" });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as JobState;
+export async function pollJob(jobId: string, city?: string): Promise<JobState> {
+  // If local job fallback
+  if (jobId.startsWith("local:")) {
+    const cityName = decodeURIComponent(jobId.replace("local:", ""));
+    try {
+      const res = await fetch(`/api/collect?city=${encodeURIComponent(cityName)}`, { cache: "no-store" });
+      if (res.ok) {
+        const j = (await res.json()) as { city: string; state?: { status: string; places: number; error?: string } };
+        const st = j.state;
+        if (st && (st.status === "done" || st.places > 0)) {
+          return {
+            job_id: jobId,
+            status: "done",
+            result: { city: cityName, collected: st.places, stored: st.places },
+          };
+        }
+        if (st && st.status === "error") {
+          return {
+            job_id: jobId,
+            status: "error",
+            error: st.error || "Scrape failed",
+          };
+        }
+        return {
+          job_id: jobId,
+          status: "running",
+          result: { city: cityName, collected: st?.places ?? 0, stored: st?.places ?? 0 },
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      job_id: jobId,
+      status: "running",
+      result: { city: cityName },
+    };
+  }
+
+  // Render job polling
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/jobs/${jobId}`, { cache: "no-store" });
+    if (res.ok) {
+      const data = (await res.json()) as JobState;
+      // If Render threw the known unpatched KeyError 'city' or server error, switch automatically to local harvester!
+      if (data.status === "error" && (data.error?.includes("city") || data.error?.includes("KeyError"))) {
+        const targetCity = city || data.result?.city;
+        if (targetCity) {
+          void fetch("/api/collect", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ city: targetCity, wait: false }),
+          }).catch(() => {});
+          return {
+            job_id: `local:${encodeURIComponent(targetCity.toLowerCase())}`,
+            status: "running",
+            result: { city: targetCity },
+          };
+        }
+      }
+      return data;
+    }
+  } catch {
+    // network hiccup
+  }
+
+  if (city) {
+    return {
+      job_id: `local:${encodeURIComponent(city.toLowerCase())}`,
+      status: "running",
+      result: { city },
+    };
+  }
+  throw new Error("Lost contact with scraping backend");
 }

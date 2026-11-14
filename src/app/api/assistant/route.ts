@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { parseTranscript, sessionMemory } from "@/lib/nlu";
+import { parseTranscript, sessionMemory, extractTimeWindow } from "@/lib/nlu";
+import { loadPlacesForCity } from "@/lib/db";
 import type { Action, AssistantResponse, Category } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -8,6 +9,7 @@ export const dynamic = "force-dynamic";
 const Body = z.object({
   transcript: z.string().min(1).max(1000),
   sessionId: z.string().min(1).max(80),
+  city: z.string().optional(),
   nlu: z.enum(["rules", "ollama", "groq", "openrouter"]).optional().default("rules"),
   currentItinerary: z
     .array(
@@ -59,6 +61,8 @@ const ActionSchema: z.ZodType<Action> = z.discriminatedUnion("type", [
       })
       .optional(),
     timeMode: z.enum(["recommended", "capped"]).optional(),
+    startHour: z.number().optional(),
+    endHour: z.number().optional(),
   }),
   z.object({
     type: z.literal("add_stop"),
@@ -92,6 +96,7 @@ const ActionSchema: z.ZodType<Action> = z.discriminatedUnion("type", [
   z.object({ type: z.literal("navigate_to"), name: z.string().min(1) }),
   z.object({ type: z.literal("adapt_weather"), condition: z.enum(["rain", "heat"]) }),
   z.object({ type: z.literal("running_late"), delayMinutes: z.number().optional() }),
+  z.object({ type: z.literal("reschedule_day"), day: z.number().min(1).max(7), maxHours: z.number().min(1).max(15), startHour: z.number().optional(), endHour: z.number().optional() }),
   z.object({
     type: z.literal("twin_simulate"),
     rainMm: z.number().optional(),
@@ -117,22 +122,24 @@ const AGENT_TOOLS = [
       parameters: {
         type: "object",
         properties: {
-          city: { type: "string", description: "City or destination name, e.g. Pune, Kalyan, Mumbai, Jaipur, Badlapur" },
+          city: { type: ["string", "null"], description: "City or destination name, e.g. Pune, Kalyan, Mumbai, Jaipur, Badlapur" },
           days: { type: "integer", minimum: 1, maximum: 7, description: "Number of trip days (default 1)" },
-          hoursPerDay: { type: "number", minimum: 2, maximum: 15, description: "Hours per day (default 8)" },
+          hoursPerDay: { type: ["number", "null"], minimum: 2, maximum: 15, description: "Hours per day (default 8)" },
           interests: {
-            type: "array",
-            items: { type: "string", enum: ["food", "culture", "nature", "market", "nightlife", "adventure", "workshop"] },
+            type: ["array", "null"],
+            items: { type: "string" },
             description: "Category interests to prioritize"
           },
-          budget: { type: "number", description: "Total budget limit in INR (₹)" },
-          vibe: { type: "string", enum: ["chill", "packed", "foodie", "heritage"] },
-          startAnchorLabel: { type: "string", description: "Specific starting landmark or area, e.g. 'Swargate', 'Pune Station', 'FC Road'" },
-          includeBreakfast: { type: "boolean", description: "Whether to slot an authentic breakfast stop (~8:30 AM)" },
-          includeLunch: { type: "boolean", description: "Whether to slot a local lunch stop (~1:00 PM)" },
-          includeDinner: { type: "boolean", description: "Whether to slot a dinner stop (~8:00 PM)" },
-          persona: { type: "string", enum: ["solo", "couple", "family", "group"], description: "Traveler persona for pacing & stamina" },
-          timeMode: { type: "string", enum: ["recommended", "capped"], description: "Time scheduling mode" }
+          budget: { type: ["number", "null"], description: "Total budget limit in INR (₹)" },
+          vibe: { type: ["string", "null"], description: "Vibe preference (chill, packed, foodie, heritage)" },
+          startAnchorLabel: { type: ["string", "null"], description: "Specific starting landmark or area, e.g. 'Swargate', 'Pune Station', 'FC Road'" },
+          includeBreakfast: { type: ["boolean", "null"], description: "Whether to slot an authentic breakfast stop (~8:30 AM)" },
+          includeLunch: { type: ["boolean", "null"], description: "Whether to slot a local lunch stop (~1:00 PM)" },
+          includeDinner: { type: ["boolean", "null"], description: "Whether to slot a dinner stop (~8:00 PM)" },
+          persona: { type: ["string", "null"], description: "Traveler persona: solo, couple, family, group" },
+          timeMode: { type: ["string", "null"], description: "Use 'capped' whenever the user specifies strict time limits, max hours, or start/end times ('till 3pm', 'from 9am to 3pm', 'max 6 hours'). Use 'recommended' for open exploration." },
+          startHour: { type: ["number", "null"], description: "Start time hour in 24h format (e.g. 9 for 9 AM, 9.5 for 9:30 AM)" },
+          endHour: { type: ["number", "null"], description: "End time hour in 24h format (e.g. 15 for 3 PM, 17 for 5 PM)" }
         },
         required: ["days"]
       }
@@ -148,24 +155,24 @@ const AGENT_TOOLS = [
         properties: {
           action: {
             type: "string",
-            enum: ["add_stop", "remove_stop", "move_stop", "swap_stops", "adapt_weather", "running_late", "twin_simulate"],
+            enum: ["add_stop", "remove_stop", "move_stop", "swap_stops", "reschedule_day", "adapt_weather", "running_late", "twin_simulate"],
             description: "Action type: 'swap_stops' to exchange two stops, 'move_stop' to relocate an existing stop, 'add_stop' to add a place, 'remove_stop' to delete, 'twin_simulate' to run what-if weather simulation."
           },
-          stopName: { type: "string", description: "Name of the place to add, remove, or move" },
-          fromDay: { type: "integer", minimum: 1, maximum: 7, description: "Source day number (1-indexed) if moving" },
-          targetDay: { type: "integer", minimum: 1, maximum: 7, description: "Target day number (1-indexed) to move or add the stop to (e.g. 2 for Day 2)" },
+          stopName: { type: ["string", "null"], description: "Name of the place to add, remove, or move" },
+          fromDay: { type: ["integer", "null"], minimum: 1, maximum: 7, description: "Source day number (1-indexed) if moving" },
+          targetDay: { type: ["integer", "null"], minimum: 1, maximum: 7, description: "Target day number (1-indexed) to move or add the stop to (e.g. 2 for Day 2)" },
           targetSlot: {
-            type: "string",
-            enum: ["morning", "afternoon", "evening"],
+            type: ["string", "null"],
             description: "Time of day slot: 'morning' (starts 8am-11am), 'afternoon' (12pm-4pm), 'evening' (5pm-9pm)"
           },
-          stopA: { type: "string", description: "First stop name if action is swap_stops" },
-          dayA: { type: "integer", minimum: 1, maximum: 7, description: "Day number of first stop if action is swap_stops" },
-          stopB: { type: "string", description: "Second stop name if action is swap_stops" },
-          dayB: { type: "integer", minimum: 1, maximum: 7, description: "Day number of second stop if action is swap_stops" },
-          condition: { type: "string", enum: ["rain", "heat"], description: "Weather condition to adapt for" },
-          delayMinutes: { type: "integer", description: "Minutes running late to catch up (default 60)" },
-          rainMm: { type: "integer", description: "Rain intensity in mm/hr for what-if digital twin simulation (e.g. 25)" }
+          stopA: { type: ["string", "null"], description: "First stop name if action is swap_stops" },
+          dayA: { type: ["integer", "null"], minimum: 1, maximum: 7, description: "Day number of first stop if action is swap_stops" },
+          stopB: { type: ["string", "null"], description: "Second stop name if action is swap_stops" },
+          dayB: { type: ["integer", "null"], minimum: 1, maximum: 7, description: "Day number of second stop if action is swap_stops" },
+          condition: { type: ["string", "null"], description: "Weather condition to adapt for" },
+          delayMinutes: { type: ["integer", "null"], description: "Minutes running late to catch up (default 60)" },
+          rainMm: { type: ["integer", "null"], description: "Rain intensity in mm/hr for what-if digital twin simulation (e.g. 25)" },
+          maxHours: { type: ["number", "null"], description: "Maximum hours limit for the day when action is reschedule_day (e.g. 6)" }
         },
         required: ["action"]
       }
@@ -245,7 +252,7 @@ async function callAgentLLM(
 
   const authHeader = isGroq ? `Bearer ${GROQ_API_KEY}` : `Bearer ${OPENROUTER_API_KEY}`;
   const modelsToTry = isGroq
-    ? ([process.env.GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"].filter(Boolean) as string[])
+    ? ([process.env.GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"].filter(Boolean) as string[])
     : [process.env.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct:free"];
 
   let itineraryContext = "";
@@ -273,14 +280,38 @@ Current active city context: ${city || "Pune"}.${itineraryContext}
 The user will speak or type natural travel requests in English, Hinglish, or casual phrasing.
 Always decide the appropriate tool call(s) and provide a warm, concise, natural verbal reply acknowledging what you are doing (e.g., "Planning a 2-day relaxed family trip in Pune with lunch on FC road...").
 
-Tool rules:
-- When the user asks to swap two stops (e.g., "swap the morning breakfast place in day 2 with day 1", "swap Vaishali with Cafe Goodluck", "swap stop A with stop B"), consult CURRENT ACTIVE ITINERARY above to identify the exact place names and days, and call mutate_itinerary with action="swap_stops", stopA="...", dayA=?, stopB="...", dayB=?.
-- When the user refers to places by relative semantic role (e.g., "the breakfast place in day 2", "the fort on day 1", "the place I moved to day 2"), consult CURRENT ACTIVE ITINERARY above to resolve the exact place name.
-- When the user asks to move, reschedule, or shift a specific stop (e.g., "move Shaniwar Wada to day 2 in the morning", "move the breakfast place which I moved to day 2 back to day 1"), use mutate_itinerary with action="move_stop", stopName="...", targetDay=?, and targetSlot="morning" | "afternoon" | "evening". NEVER call plan_trip for moving, shifting, or rescheduling stops.
-- When the user asks to add or include a specific place to a day, use mutate_itinerary with action="add_stop", stopName="...", targetDay=?, targetSlot=?.
-- When the user asks to remove, delete, or drop a stop, use mutate_itinerary with action="remove_stop", stopName="...", fromDay=?.
-- Only call plan_trip when the user explicitly requests generating or replanning a complete new trip itinerary from scratch.
-- If the user asks a general question about travel, timing, weather, or tips, answer concisely without calling tools.
+CRITICAL ITINERARY RETENTION RULES:
+1. If CURRENT ACTIVE ITINERARY is provided above and contains stops:
+   - The user ALREADY HAS AN ACTIVE ITINERARY that they are customizing.
+   - If user asks to reschedule, shorten, or cap a specific day (e.g. "On day 1 I can only roam for 6 hours max. Reschedule only day 1", "Make Day 1 shorter", "Cap Day 1 to 6 hours"):
+     Call mutate_itinerary with action="reschedule_day", targetDay=1, maxHours=6.
+     NEVER call plan_trip or set_city!
+   - NEVER call plan_trip for requests to add, remove, delete, swap, replace, move, or adjust stops!
+   - Calling plan_trip will DESTROY their current customized plan and reset everything to generic defaults!
+   - You MUST use mutate_itinerary for ALL stop additions, removals, swaps, moves, day rescheduling, or weather adaptations.
+   - ONLY call plan_trip if the user explicitly says "start over from scratch", "create a completely new trip", "reset everything", or asks to plan a trip in an entirely different city.
+   - TIME WINDOWS: When planning, if user says "from 9 am to 3 pm", set startHour=9, endHour=15, hoursPerDay=6, timeMode="capped", includeDinner=false.
+   - The user ALREADY HAS AN ACTIVE ITINERARY that they are customizing.
+   - NEVER call plan_trip for requests to add, remove, delete, swap, replace, move, or adjust stops!
+   - Calling plan_trip will DESTROY their current customized plan and reset everything to generic defaults!
+   - You MUST use mutate_itinerary for ALL stop additions, removals, swaps, moves, or weather adaptations.
+   - ONLY call plan_trip if the user explicitly says "start over from scratch", "create a completely new trip", "reset everything", or asks to plan a trip in an entirely different city.
+2. MULTI-COMMAND HANDLING:
+   - If the user's prompt contains multiple instructions (e.g. "Add another morning breakfast place and swap X with some other place", "Add X and remove Y", "Remove A and add B in Day 2"), you MUST generate MULTIPLE tool calls in your response, one for EACH instruction! Never drop or ignore parts of compound instructions!
+3. REPLACEMENT & SWAPPING RULES:
+   - When the user asks to swap a stop with another place (e.g. "swap X with Y", "replace X with Y", "swap X with some other place", "visit Y instead of X"):
+     Call mutate_itinerary with action="swap_stops", stopA="X", stopB="Y" (or stopB="some other place" if not specified).
+   - If the user asks to add a place:
+     Call mutate_itinerary with action="add_stop", stopName="[Name]", targetDay=?, targetSlot="morning" | "afternoon" | "evening". If day is not specified, default to targetDay=1.
+     If the user says "add another morning breakfast place" without naming one, suggest or pick an authentic local breakfast spot in ${city || "Pune"} (e.g. in Pune: "Vaishali", "Goodluck Cafe", "Bipin Snacks", "Chitale Bandhu") and call mutate_itinerary with action="add_stop", stopName="[Chosen Place]", targetDay=1, targetSlot="morning".
+   - If the user asks to remove a stop:
+     Call mutate_itinerary with action="remove_stop", stopName="[Name]".
+   - If the user asks to move a stop:
+     Call mutate_itinerary with action="move_stop", stopName="[Name]", targetDay=?, targetSlot=?.
+4. RELATIVE SEMANTIC ROLES:
+   - When the user refers to stops by their role (e.g. "the morning breakfast place in day 1", "the temple on day 1"), check CURRENT ACTIVE ITINERARY above to resolve the exact stop name.
+5. GENERAL QUESTIONS:
+   - If the user asks a general question about travel, timing, weather, or tips without wanting to change their plan, answer concisely without calling tools.
 Never invent proprietary IDs. When user mentions places, specify them by name.`;
 
   for (const model of modelsToTry) {
@@ -340,10 +371,12 @@ Never invent proprietary IDs. When user mentions places, specify them by name.`;
             includeLunch: !!args.includeLunch,
             includeDinner: !!args.includeDinner,
             persona: typeof args.persona === "string" ? (args.persona as never) : undefined,
-            timeMode: typeof args.timeMode === "string" ? (args.timeMode as never) : undefined,
+            timeMode: (typeof args.startHour === "number" && typeof args.endHour === "number") || args.timeMode === "capped" ? "capped" : (args.timeMode as never),
             startAnchor: typeof args.startAnchorLabel === "string" && args.startAnchorLabel
               ? { type: "place", label: args.startAnchorLabel }
               : undefined,
+            startHour: typeof args.startHour === "number" ? args.startHour : undefined,
+            endHour: typeof args.endHour === "number" ? args.endHour : undefined,
           });
           if (!verbalReply) {
             const daysNum = Number(args.days) || 1;
@@ -415,6 +448,21 @@ Never invent proprietary IDs. When user mentions places, specify them by name.`;
             }
           } else if (act === "adapt_weather") {
             actions.push({ type: "adapt_weather", condition: args.condition === "heat" ? "heat" : "rain" });
+          } else if (act === "reschedule_day") {
+            const targetDay = typeof args.targetDay === "number" ? args.targetDay : 1;
+            const maxH = typeof args.maxHours === "number" ? args.maxHours : 6;
+            const sH = typeof args.startHour === "number" ? args.startHour : undefined;
+            const eH = typeof args.endHour === "number" ? args.endHour : undefined;
+            actions.push({
+              type: "reschedule_day",
+              day: targetDay,
+              maxHours: maxH,
+              startHour: sH,
+              endHour: eH,
+            });
+            if (!verbalReply) {
+              verbalReply = `Rescheduling Day ${targetDay} to fit within ${maxH} hours max.`;
+            }
           } else if (act === "running_late") {
             actions.push({ type: "running_late", delayMinutes: Number(args.delayMinutes) || 60 });
           } else if (act === "twin_simulate") {
@@ -505,18 +553,71 @@ export async function POST(req: Request) {
   try {
     const body = Body.parse(await req.json());
     const mem = sessionMemory(body.sessionId);
+    const activeCity = body.city || mem.city || "Pune";
+    if (body.city) mem.city = body.city;
 
     // 1. Try Groq / OpenRouter function calling agent first (fastest, most accurate)
-    const agentResult = await callAgentLLM(body.transcript, mem.city, body.currentItinerary);
-    if (agentResult && agentResult.actions.length > 0) {
-      const cityAct = agentResult.actions.find((a): a is Extract<Action, { type: "set_city" }> => a.type === "set_city");
-      if (cityAct) mem.city = cityAct.city;
-      const planAct = agentResult.actions.find((a): a is Extract<Action, { type: "plan_trip" }> => a.type === "plan_trip");
-      if (planAct?.city) mem.city = planAct.city;
+    const agentResult = await callAgentLLM(body.transcript, activeCity, body.currentItinerary);
+    const isMutationIntent = /\b(add|include|put|remove|delete|drop|swap|replace|move|shift)\b/i.test(body.transcript);
+    const isOnlyAnswer = agentResult?.actions.length === 1 && agentResult.actions[0].type === "answer";
+
+    if (agentResult && agentResult.actions.length > 0 && !(isMutationIntent && isOnlyAnswer)) {
+      // Check if user had compound intent that LLM only partially answered
+      const rulesFallback = await parseTranscript(body.transcript, body.sessionId);
+      const combinedActions = [...agentResult.actions];
+      let combinedReply = agentResult.reply;
+
+      // Merge any mutation action detected by rules that LLM omitted
+      for (const ruleAct of rulesFallback.actions) {
+        const alreadyHasType = combinedActions.some((a) => a.type === ruleAct.type);
+        if (!alreadyHasType) {
+          combinedActions.push(ruleAct);
+          if (ruleAct.type === "swap_stops") {
+            combinedReply += ` Swapping ${ruleAct.stopA} with ${ruleAct.stopB}.`;
+          } else if (ruleAct.type === "add_stop") {
+            combinedReply += ` Adding ${ruleAct.name}.`;
+          } else if (ruleAct.type === "remove_stop") {
+            combinedReply += ` Removing ${ruleAct.name}.`;
+          }
+        }
+      }
+
+      const cityAct = combinedActions.find((a): a is Extract<Action, { type: "set_city" }> => a.type === "set_city");
+      if (cityAct) {
+        const hasExplicitCitySwitch = /\b(switch to|change city to|go to|explore|travel to)\b/i.test(body.transcript) || (!body.currentItinerary?.length && combinedActions.length === 1);
+        if (!hasExplicitCitySwitch) {
+          const idx = combinedActions.findIndex((a) => a.type === "set_city");
+          if (idx >= 0) combinedActions.splice(idx, 1);
+        } else {
+          mem.city = cityAct.city;
+        }
+      }
+      const timeWin = extractTimeWindow(body.transcript);
+      const planAct = combinedActions.find((a): a is Extract<Action, { type: "plan_trip" }> => a.type === "plan_trip");
+      if (planAct) {
+        if (timeWin.startHour !== undefined) planAct.startHour = timeWin.startHour;
+        if (timeWin.endHour !== undefined) {
+          planAct.endHour = timeWin.endHour;
+          planAct.hoursPerDay = timeWin.totalHours || (timeWin.endHour - (planAct.startHour || 9));
+          planAct.timeMode = "capped";
+          planAct.includeDinner = false;
+        }
+        if (/breakfast/i.test(body.transcript)) planAct.includeBreakfast = true;
+        if (/lunch/i.test(body.transcript)) planAct.includeLunch = true;
+        if (/dinner/i.test(body.transcript) && (!planAct.endHour || planAct.endHour >= 18)) planAct.includeDinner = true;
+        if (/solo|alone/i.test(body.transcript)) planAct.persona = "solo";
+      }
+      if (planAct?.city) {
+        mem.city = planAct.city;
+        const stored = await loadPlacesForCity(planAct.city.toLowerCase(), 1);
+        if (stored.length === 0) {
+          combinedReply = `This is the first time I'm searching for ${planAct.city}! Please give me just a moment while I explore and index authentic local spots for your trip.`;
+        }
+      }
 
       return NextResponse.json({
-        actions: agentResult.actions,
-        reply: agentResult.reply,
+        actions: combinedActions,
+        reply: combinedReply,
         nlu: agentResult.nlu,
         sessionId: body.sessionId,
       } satisfies AssistantResponse);
@@ -539,7 +640,16 @@ export async function POST(req: Request) {
 
     // 3. Fall back to local regex-based NLU ladder
     const { actions, reply } = await parseTranscript(body.transcript, body.sessionId);
-    return NextResponse.json({ actions, reply, nlu: "rules", sessionId: body.sessionId } satisfies AssistantResponse);
+    let finalReply = reply;
+    const planActRule = actions.find((a): a is Extract<Action, { type: "plan_trip" }> => a.type === "plan_trip");
+    const targetCityRule = planActRule?.city || mem.city;
+    if (planActRule && targetCityRule) {
+      const stored = await loadPlacesForCity(targetCityRule.toLowerCase(), 1);
+      if (stored.length === 0) {
+        finalReply = `This is the first time I'm searching for ${targetCityRule}! Please give me just a moment while I explore and index authentic local spots for your trip.`;
+      }
+    }
+    return NextResponse.json({ actions, reply: finalReply, nlu: "rules", sessionId: body.sessionId } satisfies AssistantResponse);
   } catch (e) {
     return NextResponse.json(
       {

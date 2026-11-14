@@ -123,13 +123,16 @@ function LiveScrapePanel({ city, onScraped }: { city: string; onScraped?: () => 
   useEffect(() => {
     if (!running) return;
     const t = setInterval(() => {
-      void pollJob(running)
+      void pollJob(running, city)
         .then((j) => {
-          if (j.status === "running") return;
+          if (j.status === "running") {
+            if (j.job_id !== running) setRunning(j.job_id);
+            return;
+          }
           clearInterval(t);
           setRunning(null);
           if (j.status === "done") {
-            toast.success(`Live scrape done — ${j.result?.stored ?? "?"} places stored on the backend`);
+            toast.success(`Live scrape done — ${j.result?.stored ?? "?"} places stored`);
             setNote(`Last run: ${j.result?.collected ?? "?"} collected · ${j.result?.stored ?? "?"} stored`);
             onScraped?.();
           } else {
@@ -139,7 +142,7 @@ function LiveScrapePanel({ city, onScraped }: { city: string; onScraped?: () => 
         .catch(() => toast.error("Lost contact with the live backend — check its dashboard."));
     }, 5000);
     return () => clearInterval(t);
-  }, [running, onScraped]);
+  }, [running, city, onScraped]);
 
   const run = async (): Promise<void> => {
     try {
@@ -243,7 +246,7 @@ export function RecentStrip({ places, onOpen }: { places: Experience[]; onOpen: 
 // ─── Footer / attribution panel ─────────────────────────────────────────────
 export function Attribution() {
   return (
-    <footer className="mx-auto max-w-6xl px-4 pb-32 pt-10 sm:px-6 no-print">
+    <footer className="mx-auto max-w-7xl 2xl:max-w-[1600px] px-4 sm:px-6 lg:px-8 pb-32 pt-10 no-print">
       <div className="clay-raised-lg p-6">
         <h3 className="text-sm font-bold">About the data — no fabricated ratings, ever</h3>
         <p className="mt-1.5 max-w-2xl text-[13px] leading-relaxed text-muted-foreground">

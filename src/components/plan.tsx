@@ -28,6 +28,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Volume2,
+  Zap,
   X,
 } from "lucide-react";
 import dynamic from "next/dynamic";
@@ -58,6 +59,7 @@ import {
 } from "@/lib/circumstance-adapter";
 import { Button, Modal, Slider, cn, SPRING } from "./ui";
 import { CATEGORY_EMOJI } from "./cards";
+import { resolvePlaceImage, getPlaceFallbackImage } from "@/lib/place-images";
 import { DigitalTwinPanel } from "./digital-twin-panel";
 import { useTwinStore } from "@/lib/twin-store";
 import { notifySpeechStart, notifySpeechEnd } from "@/lib/voice-utils";
@@ -102,6 +104,8 @@ export interface ReplanOptions {
   persona?: TravelerPersona;
   groupSize?: number;
   accessibleOnly?: boolean;
+  startHour?: number;
+  endHour?: number;
 }
 
 export function PlanSheet({
@@ -116,6 +120,8 @@ export function PlanSheet({
   currentCity,
   currentCityLabel,
   onOpenVoice,
+  onOpenHealth,
+  defaultDays,
 }: {
   open: boolean;
   onClose: () => void;
@@ -128,6 +134,8 @@ export function PlanSheet({
   cityCenter?: { lat: number; lon: number };
   currentCity?: string;
   currentCityLabel?: string;
+  defaultDays?: number;
+  onOpenHealth?: () => void;
 }) {
   const plan = useRoam((s) => s.plan);
   const patchPlan = useRoam((s) => s.patchPlan);
@@ -139,7 +147,10 @@ export function PlanSheet({
 
   const [dayIdx, setDayIdx] = useState(0);
   const [hours, setHours] = useState(plan ? Math.max(2, Math.min(15, Math.round(plan.days[0]?.totalHours ?? 8))) : 8);
-  const [days, setDays] = useState(plan?.days.length ?? 1);
+  const [days, setDays] = useState(plan?.days.length ?? defaultDays ?? 1);
+  useEffect(() => {
+    if (defaultDays && !plan) setDays(defaultDays);
+  }, [defaultDays, plan, open]);
   const [selectedVibe, setSelectedVibe] = useState<string>("all");
   const [transportMode, setTransportMode] = useState<TransportMode>(plan?.transportMode ?? "walk");
   const [timeMode, setTimeMode] = useState<TimeMode>(plan?.timeMode ?? "recommended");
@@ -395,7 +406,7 @@ export function PlanSheet({
     const useExplicitSelectedIds =
       overrides?.selectedPlaceIds !== undefined
         ? overrides.selectedPlaceIds
-        : overrides?.forceUseSelectedIds || hasCustomPlaceSelection
+        : (overrides?.forceUseSelectedIds || hasCustomPlaceSelection || !plan) && validIds.length > 0
           ? validIds
           : undefined;
 
@@ -520,11 +531,38 @@ export function PlanSheet({
             </p>
           </div>
 
+          {/* Trip Duration & Days */}
+          <div className="clay-raised-sm p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                1. Trip Duration
+              </span>
+              <span className="text-xs font-bold text-primary">{days} {days === 1 ? "Day" : "Days"}</span>
+            </div>
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+              {[1, 2, 3, 4, 5, 7].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDays(d)}
+                  className={cn(
+                    "rounded-xl py-1.5 px-2 text-xs font-bold transition-all border text-center cursor-pointer",
+                    days === d
+                      ? "clay-primary text-white shadow-sm border-transparent"
+                      : "bg-surface hover:bg-card border-border/50 text-foreground/80 hover:text-foreground"
+                  )}
+                >
+                  {d === 1 ? "1 Day" : d === 2 ? "2 Days" : d === 7 ? "7 Days" : `${d} Days`}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* 1. Category Filter */}
           <div className="clay-raised-sm p-3.5 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                1. Filter Categories (Strict)
+                2. Filter Categories (Strict)
               </span>
               {selectedCats.length > 0 && (
                 <button
@@ -559,7 +597,7 @@ export function PlanSheet({
           {/* 2. Starting Point */}
           <div className="clay-raised-sm p-3.5 space-y-2">
             <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-              2. Starting Anchor
+              3. Starting Anchor
             </span>
             <div className="flex flex-wrap gap-1.5">
               <button
@@ -610,7 +648,7 @@ export function PlanSheet({
           <div className="clay-raised-sm p-3.5 space-y-2 flex-1 min-h-[180px] flex flex-col">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                3. Select Places ({selectedPlaceIds.length || "Auto Top"} of {candidatePlaces.length})
+                4. Select Places ({selectedPlaceIds.length || "Auto Top"} of {candidatePlaces.length})
               </span>
               <div className="flex gap-2">
                 <button
@@ -629,8 +667,28 @@ export function PlanSheet({
                 )}
               </div>
             </div>
-            <div className="thin-scroll flex-1 overflow-y-auto max-h-56 space-y-1 pr-1">
-              {candidatePlaces.slice(0, 40).map((p) => {
+            {candidatePlaces.length === 0 ? (
+              <div className="flex flex-col items-center justify-center p-6 text-center space-y-2 border border-dashed border-border/60 rounded-xl my-2">
+                <p className="text-xs font-bold text-foreground">
+                  No places found for {currentCity || "this city"} yet
+                </p>
+                <p className="text-[11px] text-muted-foreground max-w-xs leading-relaxed">
+                  Run our live keyless AI scraper to discover OpenStreetMap spots, food gems, and culture anchors in real time.
+                </p>
+                {onOpenHealth && (
+                  <button
+                    type="button"
+                    onClick={onOpenHealth}
+                    className="mt-2 flex items-center gap-1.5 rounded-full bg-primary text-primary-foreground font-semibold px-4 py-2 text-xs shadow-md hover:brightness-110 active:scale-95 transition-all cursor-pointer"
+                  >
+                    <Zap size={13} className="text-amber-300" />
+                    <span>⚡ Run Live Scrape for {currentCity || "City"}</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="thin-scroll flex-1 overflow-y-auto max-h-56 space-y-1 pr-1">
+                {candidatePlaces.slice(0, 40).map((p) => {
                 const checked = selectedPlaceIds.includes(p.id);
                 return (
                   <label
@@ -658,13 +716,14 @@ export function PlanSheet({
                 );
               })}
             </div>
+            )}
           </div>
 
           {/* 4. Meal Anchors */}
           <div className="clay-raised-sm p-3.5 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-muted-foreground flex items-center gap-1.5">
-                🍽️ Meal Stops En Route
+                5. Meal Stops En Route
               </span>
               <span className="text-[10px] text-muted-foreground">Auto-slots authentic local food</span>
             </div>
@@ -729,7 +788,7 @@ export function PlanSheet({
           {/* 5. Transport & Time Mode */}
           <div className="clay-raised-sm p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-muted-foreground">Mode:</span>
+              <span className="text-xs font-bold text-muted-foreground">6. Travel Mode:</span>
               <div className="flex gap-1.5">
                 <button
                   onClick={() => setTransportMode("walk")}
@@ -1343,7 +1402,7 @@ export function PlanSheet({
           <div className="mt-2 rounded-xl border border-border/50 bg-surface/70 p-2 space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold text-muted-foreground flex items-center gap-1.5">
-                🍽️ Meal Stops En Route
+                5. Meal Stops En Route
               </span>
               <span className="text-[10px] text-muted-foreground">Auto-slots authentic local food</span>
             </div>
@@ -1849,14 +1908,17 @@ export function PlanSheet({
 
                   {/* Middle: Place info, Note, Badges & Directions */}
                   <div className="mt-2 flex items-start gap-2.5">
-                    {s.imageUrl && (
-                      <img
-                        src={s.imageUrl}
-                        alt={s.name}
-                        className="h-11 w-11 rounded-xl object-cover shrink-0 border border-border/40"
-                        loading="lazy"
-                      />
-                    )}
+                    <img
+                      src={resolvePlaceImage(s.imageUrl, { name: s.name, category: (s.category as Category) || "culture", id: s.experienceId })}
+                      alt={s.name}
+                      className="h-11 w-11 rounded-xl object-cover shrink-0 border border-border/40"
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      onError={(e) => {
+                        const fallback = getPlaceFallbackImage({ name: s.name, category: (s.category as Category) || "culture", id: s.experienceId });
+                        (e.target as HTMLImageElement).src = fallback;
+                      }}
+                    />
                     <div className="min-w-0 flex-1">
                       <button
                         onClick={() => {
