@@ -1,6 +1,6 @@
 "use client";
 
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import { Heart, Navigation, Scale, Zap } from "lucide-react";
 import Image from "next/image";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -11,6 +11,7 @@ import { translate, type DictKey } from "@/lib/i18n";
 import { useRoam } from "@/lib/store";
 import { CATEGORY_LABEL, CATEGORY_EMOJI } from "@/lib/catalog";
 import { deriveStopPriceInfo } from "@/lib/price-engine";
+import { resolvePlaceImage, getPlaceFallbackImage, getSafeCategoryFallback } from "@/lib/place-images";
 import { Button, HeatStrip, Sparkline, cn, SPRING } from "./ui";
 
 export { CATEGORY_EMOJI };
@@ -197,10 +198,44 @@ export function PlaceCard({
   const t = (k: DictKey) => translate(lang, k);
   const spark = quoteSparkline(exp);
   const crowd = crowdBars(exp);
+  const [imgSrc, setImgSrc] = useState(() => resolvePlaceImage(exp.imageUrl, exp));
+
+  useEffect(() => {
+    let active = true;
+    const initial = resolvePlaceImage(exp.imageUrl, exp);
+    setImgSrc(initial);
+
+    if (!initial.includes("wikimedia.org") && exp.name) {
+      const q = new URLSearchParams({
+        name: exp.name,
+        ...(exp.lat !== undefined ? { lat: String(exp.lat) } : {}),
+        ...(exp.lon !== undefined ? { lon: String(exp.lon) } : {}),
+      });
+      fetch(`/api/places/image?${q.toString()}`)
+        .then((res) => res.json())
+        .then((data: { url?: string }) => {
+          if (active && data.url) {
+            setImgSrc(data.url);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [exp.id, exp.imageUrl, exp.name, exp.category, exp.lat, exp.lon]);
 
   return (
-    <article
-      className="clay-raised clay-lift group relative flex cursor-pointer flex-col overflow-hidden transition-all duration-200"
+    <motion.article
+      layout
+      layoutId={`place-${exp.id}`}
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, scale: 0.96 }}
+      transition={{ ...SPRING, delay: Math.min(index * 0.06, 0.5) }}
+      whileHover={window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? undefined : { rotate: 0.4, y: -2 }}
+      className="clay-raised clay-lift group relative flex cursor-pointer flex-col overflow-hidden"
       onClick={() => onOpen(exp)}
       role="button"
       tabIndex={0}
@@ -209,25 +244,24 @@ export function PlaceCard({
       }}
       aria-label={`${exp.name} — ${CATEGORY_LABEL[exp.category]}`}
     >
-      {/* hero image or clay placeholder */}
+      {/* hero image */}
       <div className="relative h-40 sm:h-36 w-full overflow-hidden bg-surface">
-        {exp.imageUrl ? (
-          <Image
-            src={exp.imageUrl}
-            alt={exp.name}
-            fill
-            sizes="(max-width: 768px) 100vw, 320px"
-            className="object-cover transition-transform duration-500 group-hover:scale-[1.04]"
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              (e.target as HTMLImageElement).style.display = "none";
-            }}
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center text-5xl opacity-60 transition-transform duration-500 group-hover:scale-110">
-            {CATEGORY_EMOJI[exp.category]}
-          </div>
-        )}
+        <Image
+          src={imgSrc}
+          alt={exp.name}
+          fill
+          sizes="(max-width: 768px) 100vw, 320px"
+          className="object-cover transition-transform duration-500 group-hover:scale-[1.04]"
+          referrerPolicy="no-referrer"
+          onError={() => {
+            const fallback = getPlaceFallbackImage(exp);
+            if (imgSrc !== fallback && fallback !== imgSrc) {
+              setImgSrc(fallback);
+            } else {
+              setImgSrc(getSafeCategoryFallback(exp.category, exp.id));
+            }
+          }}
+        />
         <div className="absolute left-2.5 top-2.5 flex flex-wrap gap-1.5 max-w-[85%]">
           {exp.isLocalHost && <Badge tone="hot">🌟 Local Host</Badge>}
           {exp.community.mentions >= 150 && <Badge tone="hot">🔥 {exp.community.mentions}+</Badge>}
@@ -325,7 +359,7 @@ export function PlaceCard({
           </a>
         </div>
       </div>
-    </article>
+    </motion.article>
   );
 }
 
@@ -466,7 +500,7 @@ export function PlaceGrid({
         <p className="mt-3 font-semibold">{emptyMessage ?? `No places found for ${cityName || "this city"} yet`}</p>
         <p className="mt-1.5 text-xs text-muted-foreground">
           {onScrape
-            ? `Run our live keyless open-data scraper to discover OpenStreetMap spots, food gems, and culture anchors in real time.`
+            ? `Run our live keyless AI scraper to discover OpenStreetMap spots, food gems, and culture anchors in real time.`
             : "Widen the net — clear a filter, raise the budget, or switch neighborhoods."}
         </p>
         {onScrape && (
@@ -479,21 +513,24 @@ export function PlaceGrid({
     );
   }
   return (
-    <div
+    <motion.div
+      layout
       className={cn(
-        "grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 max-w-lg sm:max-w-none mx-auto sm:mx-0",
+        "w-full grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 2xl:grid-cols-4",
         className
       )}
     >
-      {places.slice(0, visible).map((p, i) => (
-        <PlaceCard
-          key={p.id}
-          exp={p}
-          index={i}
-          onOpen={onOpen}
-          distanceKm={userLoc && p.lat !== undefined && p.lon !== undefined ? haversineKm(userLoc.lat, userLoc.lon, p.lat, p.lon) : undefined}
-        />
-      ))}
+      <AnimatePresence mode="popLayout">
+        {places.slice(0, visible).map((p, i) => (
+          <PlaceCard
+            key={p.id}
+            exp={p}
+            index={i}
+            onOpen={onOpen}
+            distanceKm={userLoc && p.lat !== undefined && p.lon !== undefined ? haversineKm(userLoc.lat, userLoc.lon, p.lat, p.lon) : undefined}
+          />
+        ))}
+      </AnimatePresence>
       {visible < places.length && (
         <div
           ref={sentinelRef}
@@ -504,7 +541,7 @@ export function PlaceGrid({
           Loading more places — {visible} of {places.length} shown
         </div>
       )}
-    </div>
+    </motion.div>
   );
 }
 
@@ -512,7 +549,7 @@ export function CardSkeletons({ className }: { className?: string }) {
   return (
     <div
       className={cn(
-        "grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 max-w-lg sm:max-w-none mx-auto sm:mx-0",
+        "w-full grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 2xl:grid-cols-4",
         className
       )}
       aria-busy="true"

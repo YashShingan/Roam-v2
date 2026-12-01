@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { dedupKey, isBareGeoFragment, meaningfulOverlap, parseBbox, stripPossessive, tokenSim } from "@/lib/net";
 import { isVisitablePlace, normalizePlaceName, openNowFromHours, getPlaceOpenStatus } from "@/lib/pipeline";
+import { resolvePlaceImage, getPlaceFallbackImage, getSafeCategoryFallback } from "@/lib/place-images";
 
 describe("dedupKey", () => {
   it("ignores case, accents, punctuation and word order", () => {
@@ -930,5 +931,34 @@ describe("getPlaceOpenStatus & Multi-Day Place Deduplication", () => {
     if (shaniwarStop) {
       expect(shaniwarStop.openStatusBadge).toBe("open");
     }
+  });
+describe("Authentic Place Image Resolution & Pool Hygiene", () => {
+    it("resolves Jaipur landmarks to verified high-resolution travel photography", () => {
+      const hawaMahalImg = resolvePlaceImage(null, { name: "Hawa Mahal", category: "culture" });
+      expect(hawaMahalImg).toContain("photo-1603287681836");
+
+      const amberImg = resolvePlaceImage(null, { name: "Amber Fort", category: "culture" });
+      expect(amberImg).toContain("photo-1599661046289");
+
+      const jalMahalImg = resolvePlaceImage(null, { name: "Jal Mahal", category: "culture" });
+      expect(jalMahalImg).toContain("photo-1590050752117");
+    });
+
+    it("ensures market/bazaar pool never contains anime or non-authentic illustrations", () => {
+      const animePhotoId = "photo-1607604276583";
+      for (const salt of ["pink city", "mid-segment", "bazaar", "sethi complex", "mumbai"]) {
+        const fallback = getSafeCategoryFallback("market", salt);
+        expect(fallback).not.toContain(animePhotoId);
+        expect(fallback).toContain("images.unsplash.com");
+      }
+    });
+
+    it("guarantees safe category fallback returns non-empty valid URL for all categories", () => {
+      const categories = ["culture", "food", "nature", "nightlife", "market", "hidden_gem", "adventure"] as const;
+      for (const cat of categories) {
+        const img = getSafeCategoryFallback(cat, "test-id-123");
+        expect(img).toMatch(/^https:\/\//);
+      }
+    });
   });
 });

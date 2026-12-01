@@ -28,6 +28,7 @@ import Image from "next/image";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { Experience } from "@/lib/types";
+import { getPlaceFallbackImage, getSafeCategoryFallback } from "@/lib/place-images";
 import { translate, type DictKey } from "@/lib/i18n";
 import { useRoam } from "@/lib/store";
 import { download, icsForPlace } from "@/lib/exports";
@@ -58,10 +59,12 @@ export function DetailDialog({
   const t = (k: DictKey) => translate(lang, k);
   const [showSources, setShowSources] = useState(false);
   const [extra, setExtra] = useState<WikiEnrich | null>(null);
-  const [imgFailed, setImgFailed] = useState(false);
+  const [imgSrc, setImgSrc] = useState(exp?.imageUrl || "");
 
   useEffect(() => {
-    setImgFailed(false);
+    if (exp?.imageUrl) {
+      setImgSrc(exp.imageUrl);
+    }
   }, [exp?.imageUrl, exp?.id]);
 
   // Booking drawer state
@@ -233,15 +236,22 @@ export function DetailDialog({
       <div className="thin-scroll overflow-y-auto max-h-[95dvh] sm:max-h-[88dvh]">
         {/* hero */}
         <div className="relative h-52 w-full bg-surface sm:h-64">
-          {exp.imageUrl && !imgFailed ? (
+          {imgSrc || exp.imageUrl ? (
             <Image
-              src={exp.imageUrl}
+              src={(imgSrc || exp.imageUrl)!}
               alt={exp.name}
               fill
               sizes="(max-width:768px) 100vw, 700px"
               className="object-cover"
               referrerPolicy="no-referrer"
-              onError={() => setImgFailed(true)}
+              onError={() => {
+                const fallback = getPlaceFallbackImage(exp);
+                if (imgSrc !== fallback) {
+                  setImgSrc(fallback);
+                } else {
+                  setImgSrc(getSafeCategoryFallback(exp.category, exp.id));
+                }
+              }}
             />
           ) : (
             <div className="flex h-full w-full items-center justify-center text-7xl opacity-50">{CATEGORY_EMOJI[exp.category]}</div>
