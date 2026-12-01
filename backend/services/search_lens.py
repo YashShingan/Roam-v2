@@ -296,12 +296,25 @@ async def geocode_place(name: str, city: str) -> Optional[dict[str, float]]:
 
     url = f"https://nominatim.openstreetmap.org/search?q={urllib.parse.quote(f'{name}, {city}')}&format=json&limit=1"
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=6.0) as client:
             resp = await client.get(url, headers={"User-Agent": "RoamTravelApp/1.0 (open-source community signal)"})
             if resp.status_code == 200:
                 data = resp.json()
                 if data and len(data) > 0:
                     return {"lat": float(data[0]["lat"]), "lon": float(data[0]["lon"])}
+    except Exception:
+        pass
+    # Fallback to Photon when Nominatim rate-limits / blocks cloud IP (e.g. HTTP 629)
+    try:
+        ph_url = f"https://photon.komoot.io/api/?q={urllib.parse.quote(f'{name}, {city}')}&limit=1&lang=en"
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(ph_url)
+            if resp.status_code == 200:
+                features = resp.json().get("features") or []
+                if features:
+                    coords = (features[0].get("geometry") or {}).get("coordinates") or []
+                    if len(coords) >= 2:
+                        return {"lat": float(coords[1]), "lon": float(coords[0])}
     except Exception:
         pass
     return None

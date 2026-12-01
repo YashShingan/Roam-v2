@@ -20,7 +20,11 @@ async def get_places_for_city(city: str, radius_km: float = 15) -> dict:
     try:
         stored = await load_places_for_city(city.lower(), 5000)
         if stored:
-            geo = await geocode_city(city)
+            geo = None
+            try:
+                geo = await geocode_city(city)
+            except Exception:
+                geo = None
             lat = geo["lat"] if geo else (stored[0].lat or 0.0)
             lon = geo["lon"] if geo else (stored[0].lon or 0.0)
             label = geo["label"] if geo else f"{city.title()}, India"
@@ -29,14 +33,14 @@ async def get_places_for_city(city: str, radius_km: float = 15) -> dict:
                 p for p in stored
                 if p.lat is None or p.lon is None or haversine_km(lat, lon, p.lat, p.lon) <= fence_km
             ]
-            if filtered:
+            if filtered or stored:
                 return {
                     "city": city,
                     "cityLabel": label,
                     "lat": lat,
                     "lon": lon,
                     "radiusKm": radius_km,
-                    "places": [p.model_dump() for p in filtered],
+                    "places": [p.model_dump() for p in (filtered or stored)],
                     "degraded": False,
                 }
     except Exception:

@@ -121,7 +121,8 @@ async def cached(key: str, producer) -> Any:
     if hit is not None:
         return hit
     value = await producer()
-    cache_set(key, value)
+    if value is not None:
+        cache_set(key, value)
     return value
 
 

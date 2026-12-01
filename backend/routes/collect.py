@@ -68,7 +68,10 @@ async def collect_route(body: CollectBody, background_tasks: BackgroundTasks):
         return JSONResponse(result, status_code=200)
 
     # pre-validate the city so bad requests fail fast, then scrape in background
-    geo = await geocode_city(body.city)
+    try:
+        geo = await geocode_city(body.city)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Geocoding error for {body.city}: {str(e)[:160]}")
     if not geo or geo.get("lat") is None or geo.get("lon") is None:
         raise HTTPException(status_code=404, detail=f"Could not locate {body.city}")
 

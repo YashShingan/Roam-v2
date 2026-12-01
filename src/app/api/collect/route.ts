@@ -48,7 +48,15 @@ export async function POST(req: Request) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ city: body.city, token: body.token, wait: body.wait ?? false }),
       });
-      return NextResponse.json(await upstream.json(), { status: upstream.status });
+      const rawText = await upstream.text();
+      try {
+        return NextResponse.json(JSON.parse(rawText), { status: upstream.status });
+      } catch {
+        return NextResponse.json(
+          { error: rawText || `Backend HTTP ${upstream.status}` },
+          { status: upstream.status >= 400 ? upstream.status : 502 },
+        );
+      }
     }
 
     const geo = await geocodeCity(body.city);
