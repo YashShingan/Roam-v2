@@ -59,7 +59,6 @@ import {
 } from "@/lib/circumstance-adapter";
 import { Button, Modal, Slider, cn, SPRING } from "./ui";
 import { CATEGORY_EMOJI } from "./cards";
-import { resolvePlaceImage, getPlaceFallbackImage } from "@/lib/place-images";
 import { DigitalTwinPanel } from "./digital-twin-panel";
 import { useTwinStore } from "@/lib/twin-store";
 import { notifySpeechStart, notifySpeechEnd } from "@/lib/voice-utils";
@@ -673,7 +672,7 @@ export function PlanSheet({
                   No places found for {currentCity || "this city"} yet
                 </p>
                 <p className="text-[11px] text-muted-foreground max-w-xs leading-relaxed">
-                  Run our live keyless AI scraper to discover OpenStreetMap spots, food gems, and culture anchors in real time.
+                  Run our live keyless open-data scraper to discover OpenStreetMap spots, food gems, and culture anchors in real time.
                 </p>
                 {onOpenHealth && (
                   <button
@@ -1908,17 +1907,18 @@ export function PlanSheet({
 
                   {/* Middle: Place info, Note, Badges & Directions */}
                   <div className="mt-2 flex items-start gap-2.5">
-                    <img
-                      src={resolvePlaceImage(s.imageUrl, { name: s.name, category: (s.category as Category) || "culture", id: s.experienceId })}
-                      alt={s.name}
-                      className="h-11 w-11 rounded-xl object-cover shrink-0 border border-border/40"
-                      referrerPolicy="no-referrer"
-                      loading="lazy"
-                      onError={(e) => {
-                        const fallback = getPlaceFallbackImage({ name: s.name, category: (s.category as Category) || "culture", id: s.experienceId });
-                        (e.target as HTMLImageElement).src = fallback;
-                      }}
-                    />
+                    {s.imageUrl && (
+                      <img
+                        src={s.imageUrl}
+                        alt={s.name}
+                        className="h-11 w-11 rounded-xl object-cover shrink-0 border border-border/40"
+                        referrerPolicy="no-referrer"
+                        loading="lazy"
+                        onError={(e) => {
+                          (e.target as HTMLImageElement).style.display = "none";
+                        }}
+                      />
+                    )}
                     <div className="min-w-0 flex-1">
                       <button
                         onClick={() => {
