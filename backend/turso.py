@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import os
 import time
 from typing import Any, Optional
@@ -17,13 +18,16 @@ HranaTypes = ("null", "integer", "float", "text", "blob")
 
 
 def _encode_arg(v: Any) -> dict:
+    # Turso Hrana HTTP v2 requires integer values to be JSON strings (not numbers).
     if v is None:
         return {"type": "null"}
     if isinstance(v, bool):
-        return {"type": "integer", "value": 1 if v else 0}
+        return {"type": "integer", "value": "1" if v else "0"}
     if isinstance(v, int):
-        return {"type": "integer", "value": v}
+        return {"type": "integer", "value": str(v)}
     if isinstance(v, float):
+        if math.isnan(v) or math.isinf(v):
+            return {"type": "null"}
         return {"type": "float", "value": v}
     if isinstance(v, (bytes, bytearray)):
         return {"type": "blob", "base64": base64.b64encode(bytes(v)).decode("ascii")}
@@ -85,15 +89,17 @@ class TursoHttpConnection:
         rows = [[_decode_cell(c) for c in row] for row in result.get("rows", [])]
         return TursoCursor(rows)
 
-    async def execute_batch(self, statements: list[tuple[str, Any]]) -> None:
-        """One HTTP round-trip for many statements (hot write loops)."""
+    async def execute_batch(self, statements: list[tuple[str, Any]], chunk_size: int = 50) -> None:
+        """Chunked HTTP round-trips for hot write loops."""
         if not statements:
             return
-        requests = [
-            {"type": "execute", "stmt": {"sql": sql, "args": [_encode_arg(p) for p in params]}}
-            for sql, params in statements
-        ]
-        await self._pipeline(requests)
+        for i in range(0, len(statements), chunk_size):
+            batch = statements[i : i + chunk_size]
+            requests = [
+                {"type": "execute", "stmt": {"sql": sql, "args": [_encode_arg(p) for p in params]}}
+                for sql, params in batch
+            ]
+            await self._pipeline(requests)
 
     async def executescript(self, script: str) -> None:
         statements = [s.strip() for s in script.split(";") if s.strip() and not s.strip().startswith("--")]
